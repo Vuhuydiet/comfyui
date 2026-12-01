@@ -24,6 +24,7 @@ from typing import Any
 from aiohttp import web
 
 AUTH_USER_KEY = web.AppKey("comfy.auth_user", dict)
+AUTH_PUBLIC_READ_KEY = web.AppKey("comfy.auth_public_read", bool)
 
 
 def create_auth_middleware(auth_manager: "AuthManager"):
@@ -33,14 +34,19 @@ def create_auth_middleware(auth_manager: "AuthManager"):
             return await handler(request)
 
         path = request.path
+        if path == "/" and auth_manager.authenticate_request(request) is None:
+            raise web.HTTPFound("/auth/login.html")
         if path in {
-            "/health", "/api/health", "/auth/login", "/auth/refresh",
+            "/health", "/api/health", "/auth/login", "/auth/refresh", "/auth/login.html",
             "/api/auth/login", "/api/auth/refresh",
-        } or path == "/" or path == "/favicon.ico" or path.startswith("/assets/") or path.startswith("/extensions/"):
+        } or path == "/favicon.ico" or path.startswith("/assets/") or path.startswith("/extensions/"):
             return await handler(request)
 
         principal = auth_manager.authenticate_request(request)
         if principal is None:
+            if path in {"/view", "/api/view"}:
+                request[AUTH_PUBLIC_READ_KEY] = True
+                return await handler(request)
             if path in {"/ws", "/api/ws"}:
                 return web.Response(status=401, text="Authentication required")
             return web.json_response({"error": "Authentication required"}, status=401)
@@ -96,6 +102,10 @@ class AuthManager:
             CREATE TABLE IF NOT EXISTS auth_meta (
                 key TEXT PRIMARY KEY,
                 value BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS auth_resources (
+                resource TEXT PRIMARY KEY,
+                owner TEXT NOT NULL
             );
             """
         )
@@ -289,6 +299,28 @@ class AuthManager:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def register_resource(self, resource: str, owner: str) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO auth_resources(resource, owner) VALUES (?, ?)",
+                (resource, owner),
+            )
+
+    def can_access(self, resource: str, username: str | None, permission: str) -> bool:
+        with self._connection() as connection:
+            owner = connection.execute(
+                "SELECT owner FROM auth_resources WHERE resource = ?", (resource,)
+            ).fetchone()
+            if owner is None:
+                return False
+            if username == owner["owner"]:
+                return True
+            grant = connection.execute(
+                "SELECT 1 FROM auth_acl WHERE resource = ? AND (subject = ? OR public_read = 1) AND (permission = ? OR permission = 'write')",
+                (resource, username, permission),
+            ).fetchone()
+        return grant is not None
+
     def authenticate_request(self, request: web.Request) -> dict[str, Any] | None:
         token = request.headers.get("Authorization", "")
         if token.lower().startswith("bearer "):
@@ -326,9 +358,22 @@ class AuthManager:
             access, refresh = self.issue_tokens(principal["username"])
             session = self.make_access_token(principal["username"])
             response = web.json_response({"access_token": access, "refresh_token": refresh, "user": principal})
-            response.set_cookie("comfyui_session", session, httponly=True, secure=True, samesite="Strict", max_age=900)
-            response.set_cookie("comfyui_csrf", self.csrf_token(), secure=True, samesite="Strict", max_age=900)
+            secure_cookie = os.environ.get("COMFYUI_AUTH_COOKIE_SECURE", str(request.secure)).lower() in {"1", "true", "yes"}
+            response.set_cookie("comfyui_session", session, httponly=True, secure=secure_cookie, samesite="Strict", max_age=900)
+            response.set_cookie("comfyui_csrf", self.csrf_token(), secure=secure_cookie, samesite="Strict", max_age=900)
             return response
+
+        @routes.get("/auth/login.html")
+        async def login_page(request: web.Request) -> web.Response:
+            return web.Response(
+                text="""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ComfyUI sign in</title>
+<style>body{font:16px system-ui,sans-serif;max-width:28rem;margin:10vh auto;padding:2rem}label{display:block;margin-top:1rem}input,button{box-sizing:border-box;width:100%;padding:.7rem;margin-top:.35rem}button{margin-top:1.5rem}#error{color:#b42318;min-height:1.5rem}</style></head>
+<body><h1>Sign in to ComfyUI</h1><form id="login"><label>Username<input name="username" autocomplete="username" required></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><button>Sign in</button><p id="error" role="alert"></p></form>
+<script>document.querySelector('#login').addEventListener('submit',async(e)=>{e.preventDefault();const form=new FormData(e.target);const r=await fetch('/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify(Object.fromEntries(form))});if(r.ok){location.href='/';}else{document.querySelector('#error').textContent='Sign-in failed.';}});</script></body></html>""",
+                content_type="text/html",
+            )
 
         @routes.post("/auth/refresh")
         async def refresh(request: web.Request) -> web.Response:

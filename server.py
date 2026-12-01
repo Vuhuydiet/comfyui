@@ -61,7 +61,7 @@ if dependencies_available():
 
 from app import agent_host
 from app.user_manager import UserManager
-from app.auth import AUTH_USER_KEY, AuthManager, auth_database_path, create_auth_middleware, load_auth_config
+from app.auth import AUTH_PUBLIC_READ_KEY, AUTH_USER_KEY, AuthManager, auth_database_path, create_auth_middleware, load_auth_config
 from app.model_manager import ModelFileManager
 from app.custom_node_manager import CustomNodeManager
 from app.subgraph_manager import SubgraphManager
@@ -372,6 +372,24 @@ class PromptServer():
                 return history
             return {prompt_id: item for prompt_id, item in history.items() if _visible_prompt(request, prompt_id)}
 
+        def _file_resource(path):
+            return "file:" + os.path.realpath(path)
+
+        def _authorize_file(request, path, permission="read"):
+            if not self.auth_manager.enabled:
+                return True
+            principal = _request_principal(request)
+            if principal and principal.get("is_admin"):
+                return True
+            username = principal["username"] if principal else None
+            if username and self.auth_manager.can_access(_file_resource(path), username, permission):
+                return True
+            return bool(
+                permission == "read"
+                and request.get(AUTH_PUBLIC_READ_KEY)
+                and self.auth_manager.can_access(_file_resource(path), None, "read")
+            )
+
         @routes.get('/ws')
         async def websocket_handler(request):
             ws = web.WebSocketResponse()
@@ -500,8 +518,12 @@ class PromptServer():
                 return a.hexdigest() == b.hexdigest()
             return False
 
-        def image_upload(post, image_save_function=None):
-            resp, _, _ = store_image_upload(post, image_save_function)
+        def image_upload(post, image_save_function=None, request=None):
+            resp, _, filepath = store_image_upload(post, image_save_function)
+            if filepath and self.auth_manager.enabled:
+                principal = _request_principal(request)
+                if principal:
+                    self.auth_manager.register_resource(_file_resource(filepath), principal["username"])
             return resp if isinstance(resp, web.Response) else web.json_response(resp)
 
         def store_image_upload(post, image_save_function=None):
@@ -576,6 +598,10 @@ class PromptServer():
         async def upload_image(request):
             post = await request.post()
             resp, view, filepath = store_image_upload(post)
+            if filepath and self.auth_manager.enabled:
+                principal = _request_principal(request)
+                if principal:
+                    self.auth_manager.register_resource(_file_resource(filepath), principal["username"])
             if view is not None:
                 preview_id = await generate_upload_preview(view.asset.id, filepath, view.asset.preview_id)
                 live_previews = get_preview_file_paths([preview_id]) if preview_id else {}
@@ -633,7 +659,7 @@ class PromptServer():
                         original_pil.putalpha(new_alpha)
                         original_pil.save(filepath, compress_level=4, pnginfo=metadata)
 
-            return image_upload(post, image_save_function)
+            return image_upload(post, image_save_function, request)
 
         @routes.get("/view")
         async def view_image(request):
@@ -683,6 +709,8 @@ class PromptServer():
                     file = os.path.join(output_dir, filename)
 
                 if os.path.isfile(file):
+                    if not _authorize_file(request, file):
+                        return web.Response(status=403)
                     if 'preview' in request.rel_url.query:
                         with Image.open(file) as img:
                             preview_info = request.rel_url.query['preview'].split(';')
@@ -1395,6 +1423,31 @@ class PromptServer():
     async def setup(self):
         timeout = aiohttp.ClientTimeout(total=None) # no timeout
         self.client_session = aiohttp.ClientSession(timeout=timeout)
+
+    def register_prompt_outputs(self, prompt_id, history_result):
+        if not self.auth_manager.enabled:
+            return
+        owner = self.prompt_owners.get(prompt_id)
+        if owner is None:
+            return
+
+        def visit(value):
+            if isinstance(value, dict):
+                filename = value.get("filename")
+                if isinstance(filename, str):
+                    output_type = value.get("type", "output")
+                    directory = folder_paths.get_directory_by_type(output_type)
+                    if directory:
+                        path = os.path.abspath(os.path.join(directory, value.get("subfolder", ""), filename))
+                        if os.path.isfile(path):
+                            self.auth_manager.register_resource("file:" + os.path.realpath(path), owner)
+                for child in value.values():
+                    visit(child)
+            elif isinstance(value, list):
+                for child in value:
+                    visit(child)
+
+        visit(history_result)
 
     def add_routes(self):
         # The comfy-agent host mounts its own /api/agent and /api/workflows

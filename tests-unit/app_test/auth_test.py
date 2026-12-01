@@ -137,7 +137,10 @@ def test_authenticated_identity_cannot_escape_profile_directory():
 
 
 def test_resource_acl_allows_public_read_only(auth_manager):
+    auth_manager.register_resource("file:/tmp/workflow.json", "alice")
     auth_manager.grant_access("workflow-1", "alice", None, "read", public_read=True)
+    auth_manager.grant_access("file:/tmp/workflow.json", "alice", None, "read", public_read=True)
+    assert auth_manager.can_access("file:/tmp/workflow.json", None, "read")
     assert auth_manager.list_access("workflow-1", "alice")[0]["public_read"] == 1
     with pytest.raises(ValueError):
         auth_manager.grant_access("workflow-1", "alice", None, "write", public_read=True)

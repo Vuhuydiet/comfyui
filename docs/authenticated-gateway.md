@@ -54,6 +54,10 @@ login uses an HttpOnly, Secure, SameSite cookie. API clients use the access
 token returned by `/auth/login` in an `Authorization: Bearer` header and rotate
 refresh tokens through `/auth/refresh`.
 
+Opening the ComfyUI root while signed out redirects to `/auth/login.html`, a
+self-contained login screen. The page uses the same cookie-backed login flow
+as browser clients.
+
 Reset an administrator locally with filesystem access:
 
 ```sh
@@ -69,8 +73,10 @@ outputs, generated files, queue entries, and history resolve through the
 authenticated profile. Ordinary users see their own queue and history.
 Administrators can inspect and control global queue state and user data.
 
-The current implementation keeps resource ACL storage ready for named-user and
-public-read grants. Public writes are not enabled.
+Resource ACLs are managed through `/auth/acl`. Uploaded and generated files
+are registered against their submitting profile. Owners and administrators can
+grant named-user read/write access or public read access. Public writes are not
+enabled.
 
 ## Migration
 

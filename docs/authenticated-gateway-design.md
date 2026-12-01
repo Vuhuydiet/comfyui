@@ -19,9 +19,11 @@ in the auth database.
 The request middleware runs before route handlers and WebSocket handshakes. It
 rejects missing credentials with `401`, checks browser cookie mutations with a
 CSRF token, and leaves only login, refresh, static frontend assets, and health
-checks reachable without a principal. Queue and history records are tagged
+checks and ACL-approved public file views reachable without a principal. Queue and history records are tagged
 with their submitting profile, while administrators retain global operational
-access.
+access. Uploaded and generated files are registered in the auth database and
+the `/view` route checks ownership or an ACL grant before serving them. Public
+read grants are evaluated before an unauthenticated `/view` request is served.
 
 Trusted reverse-proxy identity headers, including `Tailscale-User-Login`, are
 intentionally outside this first implementation. Adding them later requires a
