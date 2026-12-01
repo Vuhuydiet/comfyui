@@ -15,6 +15,7 @@ stored below the profile directory selected from the authenticated username.
 
 The gateway does not trust `comfy-user` headers. Direct clients cannot select a
 profile by changing a request header when authentication is enabled.
+There is no platform.comfy.org account integration.
 
 ## Enable the gateway
 
