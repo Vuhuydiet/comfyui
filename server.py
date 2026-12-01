@@ -317,7 +317,7 @@ class PromptServer():
             else args.front_end_root
         )
         logging.info(f"[Prompt Server] web root: {self.web_root}")
-        self.asset_manager.register_routes(self.app, self.user_manager)
+        self.asset_manager.register_routes(self.app, self.user_manager, self.auth_manager)
         self.asset_manager.set_event_sink(self.send_sync)
 
         def _job_create_times(prompt_ids):

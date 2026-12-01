@@ -321,6 +321,11 @@ class AuthManager:
             ).fetchone()
         return grant is not None
 
+    def resource_owner(self, resource: str) -> str | None:
+        with self._connection() as connection:
+            row = connection.execute("SELECT owner FROM auth_resources WHERE resource = ?", (resource,)).fetchone()
+        return row["owner"] if row else None
+
     def authenticate_request(self, request: web.Request) -> dict[str, Any] | None:
         token = request.headers.get("Authorization", "")
         if token.lower().startswith("bearer "):
