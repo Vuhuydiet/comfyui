@@ -12,6 +12,7 @@ from urllib import parse
 from comfy.cli_args import args
 import folder_paths
 from .app_settings import AppSettings
+from .auth import AUTH_USER_KEY
 from typing import TypedDict
 
 default_user = "default"
@@ -57,6 +58,13 @@ class UserManager():
         return os.path.join(folder_paths.get_user_directory(), "users.json")
 
     def get_request_user_id(self, request):
+        authenticated = request.get(AUTH_USER_KEY)
+        if authenticated is not None:
+            user = authenticated.get("username", "")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", user):
+                raise KeyError("Invalid authenticated user")
+            return user
+
         user = "default"
         if args.multi_user and "comfy-user" in request.headers:
             user = request.headers["comfy-user"]

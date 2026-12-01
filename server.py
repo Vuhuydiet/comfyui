@@ -61,6 +61,7 @@ if dependencies_available():
 
 from app import agent_host
 from app.user_manager import UserManager
+from app.auth import AUTH_USER_KEY, AuthManager, auth_database_path, create_auth_middleware, load_auth_config
 from app.model_manager import ModelFileManager
 from app.custom_node_manager import CustomNodeManager
 from app.subgraph_manager import SubgraphManager
@@ -263,6 +264,18 @@ class PromptServer():
 
         self.asset_manager = asset_manager
         self.user_manager = UserManager()
+        auth_config = load_auth_config(args.auth_config)
+        auth_mode = args.auth_mode if args.auth_mode != "disabled" else auth_config.get("mode", "disabled")
+        if auth_mode not in {"disabled", "password"}:
+            raise ValueError(f"Unsupported authentication mode: {auth_mode}")
+        configured_auth_database = None
+        if auth_mode == "password":
+            configured_auth_database = args.auth_database or auth_config.get("database") or "default"
+        auth_path = auth_database_path(configured_auth_database,
+                                       folder_paths.get_user_directory())
+        self.auth_manager = AuthManager(auth_path, folder_paths.get_user_directory())
+        if self.auth_manager.enabled and args.auth_delete_legacy_data:
+            self.auth_manager.delete_legacy_data(folder_paths.get_user_directory())
         self.model_file_manager = ModelFileManager()
         self.custom_node_manager = CustomNodeManager()
         self.subgraph_manager = SubgraphManager()
@@ -275,8 +288,11 @@ class PromptServer():
         self.messages = asyncio.Queue()
         self.client_session:Optional[aiohttp.ClientSession] = None
         self.number = 0
+        self.prompt_owners = {}
 
         middlewares = [cache_control, deprecation_warning]
+        if self.auth_manager.enabled:
+            middlewares.insert(0, create_auth_middleware(self.auth_manager))
         if args.enable_compress_response_body:
             middlewares.append(compress_body)
 
@@ -332,6 +348,29 @@ class PromptServer():
         self.workflow_metadata = {}
 
         self.on_prompt_handlers = []
+
+        def _request_principal(request):
+            return request.get(AUTH_USER_KEY)
+
+        def _is_admin_request(request):
+            principal = _request_principal(request)
+            return not self.auth_manager.enabled or bool(principal and principal.get("is_admin"))
+
+        def _visible_prompt(request, prompt_id):
+            if not self.auth_manager.enabled or _is_admin_request(request):
+                return True
+            principal = _request_principal(request)
+            return bool(principal and self.prompt_owners.get(prompt_id) == principal["username"])
+
+        def _filter_queue(request, items):
+            if not self.auth_manager.enabled or _is_admin_request(request):
+                return items
+            return [item for item in items if _visible_prompt(request, item[1])]
+
+        def _filter_history(request, history):
+            if not self.auth_manager.enabled or _is_admin_request(request):
+                return history
+            return {prompt_id: item for prompt_id, item in history.items() if _visible_prompt(request, prompt_id)}
 
         @routes.get('/ws')
         async def websocket_handler(request):
@@ -982,6 +1021,9 @@ class PromptServer():
 
             running, queued = self.prompt_queue.get_current_queue_volatile()
             history = self.prompt_queue.get_history()
+            running = _filter_queue(request, running)
+            queued = _filter_queue(request, queued)
+            history = _filter_history(request, history)
 
             running = _remove_sensitive_from_queue(running)
             queued = _remove_sensitive_from_queue(queued)
@@ -1020,6 +1062,9 @@ class PromptServer():
 
             running, queued = self.prompt_queue.get_current_queue_volatile()
             history = self.prompt_queue.get_history(prompt_id=job_id)
+
+            if not _visible_prompt(request, job_id):
+                return web.json_response({"error": "Job not found"}, status=404)
 
             running = _remove_sensitive_from_queue(running)
             queued = _remove_sensitive_from_queue(queued)
@@ -1075,6 +1120,8 @@ class PromptServer():
                     status=400
                 )
 
+            if not _visible_prompt(request, job_id):
+                return web.json_response({"error": "Forbidden"}, status=403)
             cancelled = _cancel_job_by_id(job_id)
             return web.json_response({"cancelled": cancelled})
 
@@ -1124,6 +1171,11 @@ class PromptServer():
                     status=400,
                 )
 
+            if self.auth_manager.enabled and not _is_admin_request(request):
+                forbidden_ids = [jid for jid in job_ids if not _visible_prompt(request, jid)]
+                if forbidden_ids:
+                    return web.json_response({"error": "Forbidden"}, status=403)
+
             # Best-effort: cancel each id that is still running/pending; an id
             # that has finished or never existed is a no-op rather than a reason
             # to fail the whole batch.
@@ -1146,19 +1198,22 @@ class PromptServer():
             else:
                 offset = -1
 
-            return web.json_response(self.prompt_queue.get_history(max_items=max_items, offset=offset))
+            history = self.prompt_queue.get_history(max_items=max_items, offset=offset)
+            return web.json_response(_filter_history(request, history))
 
         @routes.get("/history/{prompt_id}")
         async def get_history_prompt_id(request):
             prompt_id = request.match_info.get("prompt_id", None)
+            if not _visible_prompt(request, prompt_id):
+                return web.json_response({"error": "Job not found"}, status=404)
             return web.json_response(self.prompt_queue.get_history(prompt_id=prompt_id))
 
         @routes.get("/queue")
         async def get_queue(request):
             queue_info = {}
             current_queue = self.prompt_queue.get_current_queue_volatile()
-            queue_info['queue_running'] = _remove_sensitive_from_queue(current_queue[0])
-            queue_info['queue_pending'] = _remove_sensitive_from_queue(current_queue[1])
+            queue_info['queue_running'] = _remove_sensitive_from_queue(_filter_queue(request, current_queue[0]))
+            queue_info['queue_pending'] = _remove_sensitive_from_queue(_filter_queue(request, current_queue[1]))
             return web.json_response(queue_info)
 
         @routes.post("/prompt")
@@ -1228,6 +1283,9 @@ class PromptServer():
                             sensitive[sensitive_val] = extra_data.pop(sensitive_val)
                     extra_data["create_time"] = int(time.time() * 1000)  # timestamp in milliseconds
                     self.prompt_queue.put((number, prompt_id, prompt, extra_data, outputs_to_execute, sensitive))
+                    principal = _request_principal(request)
+                    if principal is not None:
+                        self.prompt_owners[prompt_id] = principal["username"]
                     # The frontend can queue with an empty client_id before its socket id arrives.
                     if not json_data.get("client_id") and extra_data.get("comfy_usage_source") != "comfyui-frontend":
                         deploy_to_cloud.mark_used_headlessly()
@@ -1248,6 +1306,12 @@ class PromptServer():
         @routes.post("/queue")
         async def post_queue(request):
             json_data =  await request.json()
+            if self.auth_manager.enabled and not _is_admin_request(request):
+                if json_data.get("clear"):
+                    return web.json_response({"error": "Administrator access required"}, status=403)
+                for prompt_id in json_data.get("delete", []):
+                    if not _visible_prompt(request, prompt_id):
+                        return web.json_response({"error": "Forbidden"}, status=403)
             if "clear" in json_data:
                 if json_data["clear"]:
                     self.prompt_queue.wipe_queue()
@@ -1268,6 +1332,11 @@ class PromptServer():
 
             # Check if a specific prompt_id was provided for targeted interruption
             prompt_id = json_data.get('prompt_id')
+            if self.auth_manager.enabled and not _is_admin_request(request):
+                if not prompt_id:
+                    return web.json_response({"error": "Administrator access required"}, status=403)
+                if not _visible_prompt(request, prompt_id):
+                    return web.json_response({"error": "Forbidden"}, status=403)
             if prompt_id:
                 currently_running, _ = self.prompt_queue.get_current_queue()
 
@@ -1293,6 +1362,8 @@ class PromptServer():
 
         @routes.post("/free")
         async def post_free(request):
+            if self.auth_manager.enabled and not _is_admin_request(request):
+                return web.json_response({"error": "Administrator access required"}, status=403)
             json_data = await request.json()
             unload_models = json_data.get("unload_models", False)
             free_memory = json_data.get("free_memory", False)
@@ -1305,6 +1376,12 @@ class PromptServer():
         @routes.post("/history")
         async def post_history(request):
             json_data =  await request.json()
+            if self.auth_manager.enabled and not _is_admin_request(request):
+                if json_data.get("clear"):
+                    return web.json_response({"error": "Administrator access required"}, status=403)
+                for prompt_id in json_data.get("delete", []):
+                    if not _visible_prompt(request, prompt_id):
+                        return web.json_response({"error": "Forbidden"}, status=403)
             if "clear" in json_data:
                 if json_data["clear"]:
                     self.prompt_queue.wipe_history()
@@ -1326,6 +1403,8 @@ class PromptServer():
         # router freezes in start_multi_address().
         if args.enable_agent:
             agent_host.register(self.app)
+        if self.auth_manager.enabled:
+            self.auth_manager.add_routes(self.routes)
         self.user_manager.add_routes(self.routes)
         self.model_file_manager.add_routes(self.routes)
         self.custom_node_manager.add_routes(self.routes, self.app, nodes.LOADED_MODULE_DIRS.items())
