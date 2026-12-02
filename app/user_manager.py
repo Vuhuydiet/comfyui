@@ -58,9 +58,8 @@ class UserManager():
         return os.path.join(folder_paths.get_user_directory(), "users.json")
 
     def get_request_user_id(self, request):
-        authenticated = request.get(AUTH_USER_KEY)
-        if authenticated is not None:
-            user = authenticated.get("username", "")
+        if AUTH_USER_KEY in request:
+            user = request[AUTH_USER_KEY]["username"]
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", user):
                 raise KeyError("Invalid authenticated user")
             return user
@@ -133,7 +132,7 @@ class UserManager():
 
         @routes.get("/users")
         async def get_users(request):
-            if args.multi_user:
+            if args.multi_user and AUTH_USER_KEY not in request:
                 return web.json_response({"storage": "server", "users": self.users})
             else:
                 user_dir = self.get_request_user_filepath(request, None, create_dir=False)
@@ -144,6 +143,8 @@ class UserManager():
 
         @routes.post("/users")
         async def post_users(request):
+            if AUTH_USER_KEY in request:
+                raise web.HTTPForbidden(text="Accounts are managed through /auth/users")
             body = await request.json()
             username = body["username"]
             if username in self.users.values():

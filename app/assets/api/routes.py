@@ -22,7 +22,7 @@ from pydantic import ValidationError
 
 import folder_paths
 from app import user_manager
-from app.auth import AUTH_USER_KEY, AuthManager
+from app.auth import AUTH_MANAGER_KEY, AUTH_USER_KEY
 from app.assets import mode
 from app.assets.api import schemas_in, schemas_out
 from app.assets.services import schemas
@@ -77,7 +77,6 @@ from app.database.db import create_session
 
 ROUTES = web.RouteTableDef()
 USER_MANAGER: user_manager.UserManager | None = None
-AUTH_MANAGER: AuthManager | None = None
 _ASSETS_ENABLED = False
 SYSTEM_TAGS = frozenset({"missing", "preview"})
 _CURSOR_SORT_FIELDS: tuple[RecordSortField, ...] = (
@@ -129,13 +128,11 @@ def get_query_dict(request: web.Request) -> dict[str, Any]:
 def register_assets_routes(
     app: web.Application,
     user_manager_instance: user_manager.UserManager | None = None,
-    auth_manager: AuthManager | None = None,
 ) -> None:
-    global USER_MANAGER, AUTH_MANAGER, _ASSETS_ENABLED
+    global USER_MANAGER, _ASSETS_ENABLED
     if user_manager_instance is not None:
         USER_MANAGER = user_manager_instance
         _ASSETS_ENABLED = True
-    AUTH_MANAGER = auth_manager
     app.add_routes(ROUTES)
 
 
@@ -148,28 +145,30 @@ def _principal(request: web.Request) -> dict[str, Any] | None:
 
 
 def _asset_allowed(request: web.Request, path: str, permission: str = "read") -> bool:
-    if AUTH_MANAGER is None or not AUTH_MANAGER.enabled:
+    if AUTH_MANAGER_KEY not in request.app:
         return True
+    auth_manager = request.app[AUTH_MANAGER_KEY]
     if not path:
         return False
     principal = _principal(request)
     if principal and principal.get("is_admin"):
         return True
     resource = _resource_key(path)
-    if AUTH_MANAGER.resource_owner(resource) is None:
+    if auth_manager.resource_owner(resource) is None:
+        if permission != "read":
+            return False
         try:
             return os.path.commonpath((os.path.realpath(path), os.path.realpath(folder_paths.models_dir))) == os.path.realpath(folder_paths.models_dir)
         except ValueError:
             return False
-    if principal and AUTH_MANAGER.can_access(_resource_key(path), principal["username"], permission):
+    if principal and auth_manager.can_access(resource, principal["username"], permission):
         return True
     return False
 
 
 def _register_asset_owner(request: web.Request, path: str | None) -> None:
-    principal = _principal(request)
-    if AUTH_MANAGER is not None and AUTH_MANAGER.enabled and principal and path:
-        AUTH_MANAGER.register_resource(_resource_key(path), principal["username"])
+    if AUTH_MANAGER_KEY in request.app and AUTH_USER_KEY in request and path:
+        request.app[AUTH_MANAGER_KEY].register_resource(_resource_key(path), request[AUTH_USER_KEY]["username"])
 
 
 def _build_error_response(
@@ -837,9 +836,10 @@ async def update_asset_route(request: web.Request) -> web.Response:
         )
 
     try:
-        detail = get_asset_detail(reference_id=reference_id)
-        if not detail or not _asset_allowed(request, detail.ref.file_path, "write"):
-            return _build_error_response(403, "FORBIDDEN", "You do not have permission to update this asset.", {"id": reference_id})
+        if AUTH_MANAGER_KEY in request.app:
+            detail = get_asset_detail(reference_id=reference_id)
+            if not detail or not _asset_allowed(request, detail.ref.file_path, "write"):
+                return _build_error_response(403, "FORBIDDEN", "You do not have permission to update this asset.", {"id": reference_id})
         result = update_asset_metadata(
             reference_id=reference_id,
             name=body.name,
@@ -869,9 +869,10 @@ async def delete_asset_route(request: web.Request) -> web.Response:
     reference_id = str(uuid.UUID(request.match_info["id"]))
 
     try:
-        detail = get_asset_detail(reference_id=reference_id)
-        if not detail or not _asset_allowed(request, detail.ref.file_path, "write"):
-            return _build_error_response(403, "FORBIDDEN", "You do not have permission to delete this asset.", {"id": reference_id})
+        if AUTH_MANAGER_KEY in request.app:
+            detail = get_asset_detail(reference_id=reference_id)
+            if not detail or not _asset_allowed(request, detail.ref.file_path, "write"):
+                return _build_error_response(403, "FORBIDDEN", "You do not have permission to delete this asset.", {"id": reference_id})
         deleted = delete_asset_reference(
             reference_id=reference_id,
         )

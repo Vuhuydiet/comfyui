@@ -22,40 +22,49 @@ from pathlib import Path
 from typing import Any
 
 from aiohttp import web
+from yarl import URL
 
 AUTH_USER_KEY = web.AppKey("comfy.auth_user", dict)
 AUTH_PUBLIC_READ_KEY = web.AppKey("comfy.auth_public_read", bool)
+AUTH_MANAGER_KEY = web.AppKey["AuthManager"]("comfy.auth_manager")
 
 
-def create_auth_middleware(auth_manager: "AuthManager"):
+def create_auth_middleware(auth_manager: "AuthManager", browser_origin: str | None = None):
+    if browser_origin is not None:
+        origin_url = URL(browser_origin)
+        if origin_url.scheme not in {"http", "https"} or str(origin_url.origin()) != browser_origin:
+            raise ValueError("browser_origin must be an HTTP or HTTPS origin without a trailing slash")
+
     @web.middleware
     async def auth_middleware(request, handler):
         if not auth_manager.enabled:
             return await handler(request)
 
         path = request.path
-        if path == "/" and auth_manager.authenticate_request(request) is None:
-            raise web.HTTPFound("/auth/login.html")
+        origin = request.headers.get("Origin")
+        expected_origin = browser_origin or f"{request.scheme}://{request.host}"
         if path in {
             "/health", "/api/health", "/auth/login", "/auth/refresh", "/auth/login.html",
             "/api/auth/login", "/api/auth/refresh",
-        } or path == "/favicon.ico" or path.startswith("/assets/") or path.startswith("/extensions/"):
+        }:
+            if request.method == "POST" and origin is not None and origin != expected_origin:
+                raise web.HTTPForbidden(text="Invalid browser origin")
             return await handler(request)
 
         principal = auth_manager.authenticate_request(request)
         if principal is None:
+            if path == "/" and request.method in {"GET", "HEAD"}:
+                raise web.HTTPFound("/auth/login.html", headers={"Cache-Control": "no-store"})
             if path in {"/view", "/api/view"}:
                 request[AUTH_PUBLIC_READ_KEY] = True
                 return await handler(request)
             if path in {"/ws", "/api/ws"}:
                 return web.Response(status=401, text="Authentication required")
             return web.json_response({"error": "Authentication required"}, status=401)
-        has_bearer = request.headers.get("Authorization", "").lower().startswith("bearer ")
-        if not has_bearer and request.cookies.get("comfyui_session") and request.method not in {"GET", "HEAD", "OPTIONS"}:
-            csrf_cookie = request.cookies.get("comfyui_csrf", "")
-            csrf_header = request.headers.get("X-ComfyUI-CSRF", "")
-            if not csrf_cookie or not hmac.compare_digest(csrf_cookie, csrf_header):
-                return web.json_response({"error": "CSRF validation failed"}, status=403)
+        if "Authorization" not in request.headers and (
+            path in {"/ws", "/api/ws"} or request.method not in {"GET", "HEAD", "OPTIONS"}
+        ) and origin != expected_origin:
+            raise web.HTTPForbidden(text="Invalid browser origin")
         request[AUTH_USER_KEY] = principal
         return await handler(request)
 
@@ -226,27 +235,38 @@ class AuthManager:
             self.create_user(username, password, is_admin=True)
 
     def delete_legacy_data(self, user_directory: str) -> None:
-        """Delete legacy profile data after the operator explicitly opts in."""
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             if connection.execute(
                 "SELECT 1 FROM auth_meta WHERE key = 'legacy_migration_completed'"
             ).fetchone() is not None:
                 return
-        keep = {os.path.abspath(self.database_path), os.path.abspath(self.database_path + ".lock")}
-        data_directory = Path(user_directory)
-        if data_directory.exists():
-            for entry in data_directory.iterdir():
-                if os.path.abspath(str(entry)) in keep:
-                    continue
-                if entry.name == Path(self.database_path).name:
-                    continue
-                if entry.is_dir():
-                    shutil.rmtree(entry)
-                else:
-                    entry.unlink()
-        with self._connection() as connection:
+
+            data_directory = Path(user_directory)
+            registry = data_directory / "users.json"
+            profiles = {"default"}
+            if registry.is_symlink():
+                raise ValueError("Legacy profile registry must be a regular file")
+            if registry.exists():
+                users = json.loads(registry.read_text(encoding="utf-8"))
+                if not isinstance(users, dict) or any(
+                    not re.fullmatch(r"[A-Za-z0-9_-]+", user) or user.startswith("__") for user in users
+                ):
+                    raise ValueError("Invalid legacy profile registry")
+                profiles.update(users)
+
+            database = Path(self.database_path).resolve()
+            paths = [data_directory / profile for profile in sorted(profiles)]
+            if database == registry.resolve() or any(database.is_relative_to(path.resolve()) for path in paths):
+                raise ValueError("Authentication database overlaps legacy profile storage")
+            for path in paths:
+                if path.is_symlink():
+                    path.unlink()
+                elif path.is_dir():
+                    shutil.rmtree(path)
+            registry.unlink(missing_ok=True)
             connection.execute(
-                "INSERT OR REPLACE INTO auth_meta(key, value) VALUES ('legacy_migration_completed', ?)",
+                "INSERT INTO auth_meta(key, value) VALUES ('legacy_migration_completed', ?)",
                 (b"1",),
             )
 
@@ -327,19 +347,13 @@ class AuthManager:
         return row["owner"] if row else None
 
     def authenticate_request(self, request: web.Request) -> dict[str, Any] | None:
-        token = request.headers.get("Authorization", "")
-        if token.lower().startswith("bearer "):
-            principal = self.resolve_access_token(token[7:].strip())
-            if principal:
-                return principal
+        token = request.headers.get("Authorization")
+        if token is not None:
+            return self.resolve_access_token(token[7:].strip()) if token.lower().startswith("bearer ") else None
         session = request.cookies.get("comfyui_session")
         if session:
             return self.resolve_access_token(session)
         return None
-
-    @staticmethod
-    def csrf_token() -> str:
-        return secrets.token_urlsafe(32)
 
     def add_routes(self, routes: web.RouteTableDef) -> None:
         def require_admin(request: web.Request) -> dict[str, Any]:
@@ -356,16 +370,17 @@ class AuthManager:
 
         @routes.post("/auth/login")
         async def login(request: web.Request) -> web.Response:
+            if request.content_type != "application/json":
+                raise web.HTTPUnsupportedMediaType(text="Use application/json")
             body = await request.json()
             principal = self.authenticate(body.get("username", ""), body.get("password", ""))
             if principal is None:
                 raise web.HTTPUnauthorized(text="Invalid credentials")
             access, refresh = self.issue_tokens(principal["username"])
             session = self.make_access_token(principal["username"])
-            response = web.json_response({"access_token": access, "refresh_token": refresh, "user": principal})
-            secure_cookie = os.environ.get("COMFYUI_AUTH_COOKIE_SECURE", str(request.secure)).lower() in {"1", "true", "yes"}
-            response.set_cookie("comfyui_session", session, httponly=True, secure=secure_cookie, samesite="Strict", max_age=900)
-            response.set_cookie("comfyui_csrf", self.csrf_token(), secure=secure_cookie, samesite="Strict", max_age=900)
+            response = web.json_response({"access_token": access, "refresh_token": refresh, "user": principal},
+                                         headers={"Cache-Control": "no-store"})
+            response.set_cookie("comfyui_session", session, httponly=True, secure=True, samesite="Strict", max_age=900)
             return response
 
         @routes.get("/auth/login.html")

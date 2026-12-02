@@ -334,7 +334,7 @@ def cuda_malloc_warning():
             logging.warning("\nWARNING: this card most likely does not support cuda-malloc, if you get \"CUDA error\" please run ComfyUI with: --disable-cuda-malloc\n")
 
 
-def prompt_worker(q, server_instance, asset_manager):
+def prompt_worker(q, server_instance, asset_manager, register_outputs=None):
     current_time: float = 0.0
     cache_ram = 0
     cache_ram_inactive = 0
@@ -382,7 +382,8 @@ def prompt_worker(q, server_instance, asset_manager):
                 asset_manager.pause_background_scan()
                 background_scan_paused = True
                 e.execute(item[2], prompt_id, extra_data, item[4])
-                server_instance.register_prompt_outputs(prompt_id, e.history_result)
+                if register_outputs is not None:
+                    register_outputs(prompt_id, e.history_result)
 
                 need_gc = True
 
@@ -628,7 +629,8 @@ def start_comfyui(asyncio_loop=None):
     prompt_server.add_routes()
     hijack_progress(prompt_server)
 
-    threading.Thread(target=prompt_worker, daemon=True, args=(prompt_server.prompt_queue, prompt_server, asset_manager)).start()
+    register_outputs = prompt_server.register_prompt_outputs if prompt_server.auth_manager.enabled else None
+    threading.Thread(target=prompt_worker, daemon=True, args=(prompt_server.prompt_queue, prompt_server, asset_manager, register_outputs)).start()
 
     if args.quick_test_for_ci:
         exit(0)

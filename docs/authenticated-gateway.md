@@ -1,9 +1,8 @@
 # Authenticated gateway
 
-The authenticated gateway is an opt-in username/password boundary for a
-self-hosted ComfyUI instance. Tailscale or another network control may limit
-who can reach the port, while ComfyUI authenticates each user and applies
-profile ownership checks.
+The authenticated gateway is an opt-in prototype. Use a disposable data mount
+for local testing. A shared deployment requires isolation for workflow jobs
+before users can safely keep private inputs and outputs on the same instance.
 
 ## Threat model
 
@@ -17,7 +16,7 @@ The gateway does not trust `comfy-user` headers. Direct clients cannot select a
 profile by changing a request header when authentication is enabled.
 There is no platform.comfy.org account integration.
 
-## Enable the gateway
+## Test the gateway
 
 Authentication is disabled by default. Use a JSON file selected with
 `--auth-config` or `COMFYUI_AUTH_CONFIG`.
@@ -25,7 +24,8 @@ Authentication is disabled by default. Use a JSON file selected with
 ```json
 {
   "mode": "password",
-  "database": "default"
+  "database": "default",
+  "browser_origin": "https://comfy.example.net"
 }
 ```
 
@@ -35,13 +35,17 @@ database should live on a separate persistent volume. The command-line flags
 `--auth-mode password` and `--auth-database PATH` provide the equivalent direct
 configuration.
 
+Set `browser_origin` to the exact HTTPS origin browsers use when a local proxy
+terminates TLS. ComfyUI checks that origin for cookie-authenticated writes and
+WebSocket upgrades. Tailscale can limit access to the endpoint.
+
 Create the first administrator through environment variables on the first
 startup. Remove them after the account is created.
 
 ```sh
 COMFYUI_AUTH_BOOTSTRAP_USERNAME=admin \
 COMFYUI_AUTH_BOOTSTRAP_PASSWORD='use-a-long-unique-password' \
-python main.py --auth-mode password --auth-delete-legacy-data
+python main.py --auth-config gateway.json
 ```
 
 The database stores password hashes and refresh-token hashes. Passwords and
@@ -61,29 +65,27 @@ as browser clients.
 Reset an administrator locally with filesystem access:
 
 ```sh
-python utils/comfyui_auth_admin.py --database default admin
+python -m utils.comfyui_auth_admin --database default admin
 ```
 
-The reset invalidates refresh tokens for that account.
+The reset invalidates access and refresh tokens for that account.
 
 ## Resource policy
 
-Models and read-only metadata remain shared. Settings, workflows, uploads,
-outputs, generated files, queue entries, and history resolve through the
-authenticated profile. Ordinary users see their own queue and history.
-Administrators can inspect and control global queue state and user data.
-
-Resource ACLs are managed through `/auth/acl`. Uploaded and generated files
-are registered against their submitting profile. Owners and administrators can
-grant named-user read/write access or public read access. Public writes are not
-enabled.
+The HTTP gateway scopes settings, user data, and job lists to profiles.
+Administrators have global queue controls. `/auth/acl` stores grants for the
+file-serving routes that consult the auth database. Workflows still run with
+the server process's filesystem access, including shared input and output
+directories. End-to-end ACL enforcement and administrator access to every
+user-owned resource are incomplete.
 
 ## Migration
 
-Enabling authentication is an explicit migration boundary. Existing profile
-data is not silently mapped into authenticated accounts. Operators must back up
-the application data mount before enabling the gateway because the planned
-migration policy deletes legacy profile data.
+Use `--auth-delete-legacy-data` only for an intentional reset after backing up
+the application data mount. It deletes `user/default`, profile directories
+listed in `user/users.json`, and the registry itself. Restarting with the same
+auth database skips a completed reset. Shared input and output directories are
+outside that reset.
 
 ## Disable during development
 

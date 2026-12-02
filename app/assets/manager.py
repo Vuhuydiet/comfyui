@@ -15,7 +15,6 @@ from app.assets import mode
 from app.assets.lifecycle import record_hash_mode_transition_intent, run_shutdown, run_startup
 from app.database.db import dependencies_available
 from app.user_manager import UserManager
-from app.auth import AuthManager
 from comfy.cli_args import args
 
 # These need the database packages. Without them only NoAssets is used, and it
@@ -41,8 +40,7 @@ class AssetManager(Protocol):
     def shutdown(self) -> None: ...
 
     def register_routes(
-        self, app: web.Application, user_manager: UserManager | None,
-        auth_manager: AuthManager | None = None,
+        self, app: web.Application, user_manager: UserManager | None
     ) -> None: ...
 
     def ensure_scan_started(self) -> None: ...
@@ -101,12 +99,11 @@ class NoAssets:
         _shutdown_assets()
 
     def register_routes(
-        self, app: web.Application, user_manager: UserManager | None,
-        auth_manager: AuthManager | None = None,
+        self, app: web.Application, user_manager: UserManager | None
     ) -> None:
         if not dependencies_available():
             return
-        register_assets_routes(app, user_manager, auth_manager)
+        register_assets_routes(app)
         asset_seeder.disable()
 
     def ensure_scan_started(self) -> None:
@@ -163,10 +160,9 @@ class AssetsEnabled:
         _shutdown_assets()
 
     def register_routes(
-        self, app: web.Application, user_manager: UserManager | None,
-        auth_manager: AuthManager | None = None,
+        self, app: web.Application, user_manager: UserManager | None
     ) -> None:
-        register_assets_routes(app, user_manager, auth_manager)
+        register_assets_routes(app, user_manager)
 
     def ensure_scan_started(self) -> None:
         asset_seeder.start(roots=("models", "input", "output"))

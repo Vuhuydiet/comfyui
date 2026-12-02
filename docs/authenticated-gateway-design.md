@@ -1,8 +1,7 @@
 # Authenticated gateway design note
 
-The gateway places the authentication boundary inside the ComfyUI HTTP and
-WebSocket server. Tailscale can restrict network reachability, but it is not an
-identity provider in this design. ComfyUI validates username/password
+The prototype places the authentication boundary inside the ComfyUI HTTP and
+WebSocket server. Tailscale restricts network reachability. ComfyUI validates username/password
 credentials, creates a short-lived signed access token, and records a rotated
 refresh token in the centralized auth database.
 
@@ -16,14 +15,18 @@ resource grants. Password hashes use a memory-hard `scrypt` derivation with a
 per-password salt. Access-token signing material is generated once and stored
 in the auth database.
 
-The request middleware runs before route handlers and WebSocket handshakes. It
-rejects missing credentials with `401`, checks browser cookie mutations with a
-CSRF token, and leaves only login, refresh, static frontend assets, and health
-checks and ACL-approved public file views reachable without a principal. Queue and history records are tagged
-with their submitting profile, while administrators retain global operational
-access. Uploaded and generated files are registered in the auth database and
-the `/view` route checks ownership or an ACL grant before serving them. Public
-read grants are evaluated before an unauthenticated `/view` request is served.
+Request middleware authenticates HTTP requests and WebSocket handshakes.
+Cookie-authenticated writes and WebSocket upgrades must have the expected
+browser origin. The server keys WebSocket connections by account and client ID.
+Queue and history records track their submitting profile and administrators
+retain global queue access. `/view` checks the auth database before serving
+registered files, including files with public-read grants.
+
+The HTTP checks do not cover workflow execution. Built-in nodes use shared
+filesystem paths and custom nodes run in the server process. A shared
+deployment needs an execution boundary with per-account filesystem access and
+read-only shared models. An isolated worker can receive the job inputs and
+report generated files back to the gateway for ownership and sharing checks.
 
 Trusted reverse-proxy identity headers, including `Tailscale-User-Login`, are
 intentionally outside this first implementation. Adding them later requires a

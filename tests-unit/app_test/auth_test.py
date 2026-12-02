@@ -70,7 +70,7 @@ async def test_websocket_without_credentials_is_rejected(auth_manager):
 
 
 @pytest.mark.asyncio
-async def test_cookie_mutation_requires_csrf_header(auth_manager):
+async def test_cookie_mutation_requires_the_browser_origin(auth_manager):
     app = web.Application(middlewares=[create_auth_middleware(auth_manager)])
     routes = web.RouteTableDef()
     auth_manager.add_routes(routes)
@@ -87,8 +87,17 @@ async def test_cookie_mutation_requires_csrf_header(auth_manager):
         })
         assert login.status == 200
         session_cookie = login.cookies["comfyui_session"].value
-        response = await client.post("/protected", headers={"Cookie": f"comfyui_session={session_cookie}"})
+        assert login.cookies["comfyui_session"]["secure"]
+        headers = {"Cookie": f"comfyui_session={session_cookie}"}
+        origin = str(client.make_url("/").origin())
+        response = await client.post("/protected", headers={**headers, "Origin": origin})
+        assert response.status == 200
+        response = await client.post("/protected", headers={**headers, "Origin": "https://other.example"})
         assert response.status == 403
+        response = await client.post("/protected", headers=headers)
+        assert response.status == 403
+        response = await client.post("/protected", headers={**headers, "Authorization": "Bearer invalid"})
+        assert response.status == 401
 
 
 @pytest.mark.asyncio
@@ -165,9 +174,17 @@ def test_legacy_deletion_is_explicit_and_one_time(tmp_path):
     data_dir.mkdir()
     (data_dir / "default").mkdir()
     (data_dir / "default" / "workflow.json").write_text("{}")
+    (data_dir / "old-profile").mkdir()
+    (data_dir / "users.json").write_text('{"old-profile": "Old profile"}')
+    (data_dir / "comfyui.db").write_bytes(b"application database")
+    (data_dir / "__system").mkdir()
     manager = AuthManager(str(data_dir / "comfyui-auth.db"), str(data_dir))
     manager.delete_legacy_data(str(data_dir))
     assert not (data_dir / "default").exists()
+    assert not (data_dir / "old-profile").exists()
+    assert not (data_dir / "users.json").exists()
+    assert (data_dir / "comfyui.db").read_bytes() == b"application database"
+    assert (data_dir / "__system").is_dir()
     (data_dir / "alice").mkdir()
     manager.delete_legacy_data(str(data_dir))
     assert (data_dir / "alice").exists()

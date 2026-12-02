@@ -61,7 +61,7 @@ if dependencies_available():
 
 from app import agent_host
 from app.user_manager import UserManager
-from app.auth import AUTH_PUBLIC_READ_KEY, AUTH_USER_KEY, AuthManager, auth_database_path, create_auth_middleware, load_auth_config
+from app.auth import AUTH_MANAGER_KEY, AUTH_PUBLIC_READ_KEY, AUTH_USER_KEY, AuthManager, auth_database_path, create_auth_middleware, load_auth_config
 from app.model_manager import ModelFileManager
 from app.custom_node_manager import CustomNodeManager
 from app.subgraph_manager import SubgraphManager
@@ -292,7 +292,7 @@ class PromptServer():
 
         middlewares = [cache_control, deprecation_warning]
         if self.auth_manager.enabled:
-            middlewares.insert(0, create_auth_middleware(self.auth_manager))
+            middlewares.insert(0, create_auth_middleware(self.auth_manager, auth_config.get("browser_origin")))
         if args.enable_compress_response_body:
             middlewares.append(compress_body)
 
@@ -309,6 +309,8 @@ class PromptServer():
 
         max_upload_size = round(args.max_upload_size * 1024 * 1024)
         self.app = web.Application(client_max_size=max_upload_size, middlewares=middlewares)
+        if self.auth_manager.enabled:
+            self.app[AUTH_MANAGER_KEY] = self.auth_manager
         self.sockets = dict()
         self.sockets_metadata = dict()
         self.web_root = (
@@ -317,7 +319,7 @@ class PromptServer():
             else args.front_end_root
         )
         logging.info(f"[Prompt Server] web root: {self.web_root}")
-        self.asset_manager.register_routes(self.app, self.user_manager, self.auth_manager)
+        self.asset_manager.register_routes(self.app, self.user_manager)
         self.asset_manager.set_event_sink(self.send_sync)
 
         def _job_create_times(prompt_ids):
@@ -392,23 +394,27 @@ class PromptServer():
 
         @routes.get('/ws')
         async def websocket_handler(request):
+            client_id = request.rel_url.query.get('clientId') or uuid.uuid4().hex
+            principal = _request_principal(request)
+            owner = principal["username"] if principal else None
+            if owner is not None and len(client_id) > 128:
+                raise web.HTTPBadRequest(text="Invalid client ID")
+            sid = f"{owner}:{client_id}" if owner is not None else client_id
             ws = web.WebSocketResponse()
             await ws.prepare(request)
-            sid = request.rel_url.query.get('clientId', '')
-            if sid:
-                # Reusing existing session, remove old
-                self.sockets.pop(sid, None)
-            else:
-                sid = uuid.uuid4().hex
 
             # Store WebSocket for backward compatibility
+            previous = self.sockets.get(sid)
             self.sockets[sid] = ws
             # Store metadata separately
             self.sockets_metadata[sid] = {"feature_flags": {}}
 
             try:
+                if previous is not None:
+                    await previous.close()
                 # Send initial state to the new client
-                await self.send("status", {"status": self.get_queue_info(), "sid": sid}, sid)
+                queue_owner = owner if principal and not principal["is_admin"] else None
+                await self.send("status", {"status": self.get_queue_info(queue_owner), "sid": client_id}, sid)
                 # On reconnect if we are the currently executing client send the current node
                 if self.client_id == sid and self.last_node_id is not None:
                     await self.send("executing", { "node": self.last_node_id }, sid)
@@ -446,8 +452,9 @@ class PromptServer():
                         except Exception as e:
                             logging.error(f"Error processing WebSocket message: {e}")
             finally:
-                self.sockets.pop(sid, None)
-                self.sockets_metadata.pop(sid, None)
+                if self.sockets.get(sid) is ws:
+                    self.sockets.pop(sid, None)
+                    self.sockets_metadata.pop(sid, None)
             return ws
 
         @routes.get("/")
@@ -905,7 +912,9 @@ class PromptServer():
 
         @routes.get("/prompt")
         async def get_prompt(request):
-            return web.json_response(self.get_queue_info())
+            principal = _request_principal(request)
+            owner = principal["username"] if principal and not principal["is_admin"] else None
+            return web.json_response(self.get_queue_info(owner))
 
         def node_info(node_class):
             obj_class = nodes.NODE_CLASS_MAPPINGS[node_class]
@@ -1291,6 +1300,10 @@ class PromptServer():
 
                 if "client_id" in json_data:
                     extra_data["client_id"] = json_data["client_id"]
+                principal = _request_principal(request)
+                client_id = extra_data.get("client_id")
+                if principal is not None and client_id and (not isinstance(client_id, str) or len(client_id) > 128):
+                    raise web.HTTPBadRequest(text="Invalid client ID")
 
                 extra_data.pop("workflow_metadata", None)
                 metadata = valid_workflow_metadata(json_data)
@@ -1310,10 +1323,12 @@ class PromptServer():
                         if sensitive_val in extra_data:
                             sensitive[sensitive_val] = extra_data.pop(sensitive_val)
                     extra_data["create_time"] = int(time.time() * 1000)  # timestamp in milliseconds
-                    self.prompt_queue.put((number, prompt_id, prompt, extra_data, outputs_to_execute, sensitive))
-                    principal = _request_principal(request)
                     if principal is not None:
+                        if prompt_id in self.prompt_owners:
+                            raise web.HTTPConflict(text="Prompt ID already in use")
                         self.prompt_owners[prompt_id] = principal["username"]
+                        sensitive["client_id"] = f"{principal['username']}:{client_id}" if client_id else None
+                    self.prompt_queue.put((number, prompt_id, prompt, extra_data, outputs_to_execute, sensitive))
                     # The frontend can queue with an empty client_id before its socket id arrives.
                     if not json_data.get("client_id") and extra_data.get("comfy_usage_source") != "comfyui-frontend":
                         deploy_to_cloud.mark_used_headlessly()
@@ -1365,6 +1380,8 @@ class PromptServer():
                     return web.json_response({"error": "Administrator access required"}, status=403)
                 if not _visible_prompt(request, prompt_id):
                     return web.json_response({"error": "Forbidden"}, status=403)
+                self.prompt_queue.interrupt_if_running(prompt_id)
+                return web.Response(status=200)
             if prompt_id:
                 currently_running, _ = self.prompt_queue.get_current_queue()
 
@@ -1522,14 +1539,24 @@ class PromptServer():
             web.static('/', self.web_root),
         ])
 
-    def get_queue_info(self):
+    def get_queue_info(self, owner=None):
         prompt_info = {}
         exec_info = {}
-        exec_info['queue_remaining'] = self.prompt_queue.get_tasks_remaining()
+        if owner is None:
+            exec_info['queue_remaining'] = self.prompt_queue.get_tasks_remaining()
+        else:
+            running, queued = self.prompt_queue.get_current_queue_volatile()
+            exec_info['queue_remaining'] = sum(self.prompt_owners.get(item[1]) == owner for item in (*running, *queued))
         prompt_info['exec_info'] = exec_info
         return prompt_info
 
     async def send(self, event, data, sid=None):
+        if self.auth_manager.enabled and sid is None:
+            if event == "status":
+                for socket_id in list(self.sockets):
+                    owner = socket_id.partition(":")[0]
+                    await self.send_json(event, {"status": self.get_queue_info(owner)}, socket_id)
+            return
         if event == BinaryEventTypes.UNENCODED_PREVIEW_IMAGE:
             await self.send_image(data, sid=sid)
         elif event == BinaryEventTypes.PREVIEW_IMAGE_WITH_METADATA:
