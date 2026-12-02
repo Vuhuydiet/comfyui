@@ -31,9 +31,11 @@ def gateway_client(monkeypatch, tmp_path, **config):
 
 
 @pytest.mark.asyncio
-async def test_signed_out_browser_can_follow_a_link_to_the_gateway(monkeypatch, tmp_path):
-    client, _ = gateway_client(monkeypatch, tmp_path)
+async def test_browser_can_follow_a_link_to_the_gateway(monkeypatch, tmp_path):
+    client, headers = gateway_client(monkeypatch, tmp_path)
+    (tmp_path / "index.html").write_text("ComfyUI frontend")
     navigation = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+    token = headers["alice"]["Authorization"].split()[1]
 
     async with client:
         response = await client.get("/", headers=navigation)
@@ -43,6 +45,12 @@ async def test_signed_out_browser_can_follow_a_link_to_the_gateway(monkeypatch, 
         assert (await client.get("/auth/login.html", headers={"Sec-Fetch-Site": "cross-site"})).status == 403
         assert (await client.post("/auth/login", headers=navigation, json={})).status == 403
         assert (await client.get("/queue", headers=navigation)).status == 401
+
+        browser = {**navigation, "Cookie": f"comfyui_session={token}"}
+        response = await client.get("/", headers=browser)
+        assert response.status == 200
+        assert await response.text() == "ComfyUI frontend"
+        assert (await client.get("/queue", headers=browser)).status == 403
 
 
 @pytest.mark.asyncio

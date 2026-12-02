@@ -204,14 +204,14 @@ def is_loopback(host):
     return loopback
 
 
-def create_origin_only_middleware(*, allow_gateway_login=False):
+def create_origin_only_middleware(*, allow_gateway_navigation=False):
     @web.middleware
     async def origin_only_middleware(request: web.Request, handler):
         if request.headers.get("Sec-Fetch-Site") == "cross-site":
             if not (
-                allow_gateway_login
+                allow_gateway_navigation
                 and request.method in {"GET", "HEAD"}
-                and request.path == "/auth/login.html"
+                and request.path in {"/", "/auth/login.html"}
                 and request.headers.get("Sec-Fetch-Mode") == "navigate"
                 and request.headers.get("Sec-Fetch-Dest") == "document"
             ):
@@ -309,7 +309,7 @@ class PromptServer():
         if args.enable_cors_header:
             middlewares.append(create_cors_middleware(args.enable_cors_header))
         else:
-            middlewares.append(create_origin_only_middleware(allow_gateway_login=self.auth_manager.enabled))
+            middlewares.append(create_origin_only_middleware(allow_gateway_navigation=self.auth_manager.enabled))
 
         if args.offline:
             middlewares.append(create_block_external_middleware())

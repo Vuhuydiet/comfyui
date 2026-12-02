@@ -57,6 +57,10 @@ def create_auth_middleware(auth_manager: "AuthManager", browser_origin: str | No
         expected_origin = browser_origin or f"{request.scheme}://{request.host}"
         if anonymous_health and request.method in {"GET", "HEAD"} and path in {"/health", "/api/health"}:
             return await handler(request)
+        if request.method in {"GET", "HEAD"} and path in {
+            "/assets/images/comfy-logo-wordmark.svg", "/fonts/inter-latin-normal.woff2",
+        }:
+            return await handler(request)
         if path in {
             "/auth/login", "/auth/refresh", "/auth/login.html",
             "/api/auth/login", "/api/auth/refresh",
@@ -433,14 +437,8 @@ class AuthManager:
 
         @routes.get("/auth/login.html")
         async def login_page(request: web.Request) -> web.Response:
-            return web.Response(
-                text="""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ComfyUI sign in</title>
-<style>body{font:16px system-ui,sans-serif;max-width:28rem;margin:10vh auto;padding:2rem}label{display:block;margin-top:1rem}input,button{box-sizing:border-box;width:100%;padding:.7rem;margin-top:.35rem}button{margin-top:1.5rem}#error{color:#b42318;min-height:1.5rem}</style></head>
-<body><h1>Sign in to ComfyUI</h1><form id="login"><label>Username<input name="username" autocomplete="username" required></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><button>Sign in</button><p id="error" role="alert"></p></form>
-<script>document.querySelector('#login').addEventListener('submit',async(e)=>{e.preventDefault();const form=new FormData(e.target);const r=await fetch('/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify({...Object.fromEntries(form),browser:true})});if(r.ok){location.href='/';}else{document.querySelector('#error').textContent='Sign-in failed.';}});</script></body></html>""",
-                content_type="text/html",
+            return web.FileResponse(
+                Path(__file__).with_name("auth_login.html"), headers={"Cache-Control": "no-store"},
             )
 
         @routes.post("/auth/refresh")

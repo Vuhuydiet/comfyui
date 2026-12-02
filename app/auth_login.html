@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · ComfyUI</title>
+  <style>
+    @font-face {
+      font-family: Inter;
+      src: url("/fonts/inter-latin-normal.woff2") format("woff2");
+      font-weight: 100 900;
+      font-display: swap;
+    }
+
+    :root {
+      color-scheme: dark;
+      --canvas: #09090a;
+      --panel: #171718;
+      --control: #202121;
+      --border: #3c3d42;
+      --text: #f3f3f3;
+      --muted: #b4b4b4;
+      --accent: #f2ff59;
+      --focus: #73c2fa;
+      --error: #ffa8a8;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      display: grid;
+      min-height: 100vh;
+      min-height: 100dvh;
+      margin: 0;
+      padding: 24px 16px;
+      place-items: center;
+      background: radial-gradient(circle, #262729 1px, transparent 1px) 0 0 / 24px 24px, var(--canvas);
+      color: var(--text);
+      font: 14px/1.5 Inter, system-ui, sans-serif;
+    }
+
+    main {
+      width: min(100%, 424px);
+      padding: clamp(24px, 7vw, 36px);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      background: var(--panel);
+      box-shadow: 0 16px 48px #0008;
+    }
+
+    header { margin-bottom: 28px; }
+    header img { display: block; width: 108px; height: 30px; margin-bottom: 24px; }
+    h1 { margin: 0; font-size: 24px; font-weight: 650; letter-spacing: -.025em; line-height: 1.25; }
+    header p { margin: 8px 0 0; color: var(--muted); }
+    form { display: grid; gap: 16px; }
+    label { display: block; margin-bottom: 6px; font-weight: 550; }
+    input, button { font: inherit; }
+
+    input {
+      width: 100%;
+      min-height: 44px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--control);
+      color: var(--text);
+    }
+
+    input:focus { border-color: var(--focus); }
+    :focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+    .password { position: relative; }
+    .password input { padding-right: 70px; }
+
+    #toggle-password {
+      position: absolute;
+      inset: 5px 5px 5px auto;
+      padding: 0 10px;
+      border: 0;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    #toggle-password:hover { background: #313235; color: var(--text); }
+
+    #submit {
+      min-height: 44px;
+      margin-top: 4px;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      background: var(--accent);
+      color: #171718;
+      font-weight: 650;
+      cursor: pointer;
+    }
+
+    #submit:hover { background: #f7ff8a; }
+    #submit:disabled { opacity: .7; cursor: wait; }
+    #error, noscript { margin: 0; color: var(--error); }
+  </style>
+</head>
+<body>
+  <main aria-labelledby="title">
+    <header>
+      <img src="/assets/images/comfy-logo-wordmark.svg" alt="" width="108" height="30">
+      <h1 id="title">Sign in to ComfyUI</h1>
+      <p>Use the account provided by your administrator.</p>
+    </header>
+
+    <form id="login" method="post" action="/auth/login">
+      <div>
+        <label for="username">Username</label>
+        <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+      </div>
+      <div>
+        <label for="password">Password</label>
+        <div class="password">
+          <input id="password" name="password" type="password" autocomplete="current-password" required>
+          <button id="toggle-password" type="button" aria-controls="password" aria-label="Show password">Show</button>
+        </div>
+      </div>
+      <p id="error" role="alert" hidden></p>
+      <button id="submit" type="submit">Sign in</button>
+      <noscript>Enable JavaScript to sign in.</noscript>
+    </form>
+  </main>
+  <script>
+    const form = document.getElementById('login');
+    const password = document.getElementById('password');
+    const toggle = document.getElementById('toggle-password');
+    const submit = document.getElementById('submit');
+    const error = document.getElementById('error');
+
+    toggle.addEventListener('click', () => {
+      const show = password.type === 'password';
+      password.type = show ? 'text' : 'password';
+      toggle.textContent = show ? 'Hide' : 'Show';
+      toggle.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+    });
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      submit.disabled = true;
+      submit.textContent = 'Signing in…';
+      error.hidden = true;
+
+      try {
+        const response = await fetch(form.action, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ ...Object.fromEntries(new FormData(form)), browser: true }),
+        });
+        if (response.ok) {
+          window.location.replace('/');
+          return;
+        }
+        error.textContent = response.status === 401 ? 'Check your username and password.'
+          : response.status === 429 ? 'Too many attempts. Try again in a minute.'
+          : 'Couldn’t sign in. Try again.';
+      } catch {
+        error.textContent = 'Couldn’t reach ComfyUI. Try again.';
+      }
+      error.hidden = false;
+      submit.disabled = false;
+      submit.textContent = 'Sign in';
+    });
+  </script>
+</body>
+</html>
