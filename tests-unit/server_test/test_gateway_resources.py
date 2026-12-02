@@ -31,6 +31,21 @@ def gateway_client(monkeypatch, tmp_path, **config):
 
 
 @pytest.mark.asyncio
+async def test_signed_out_browser_can_follow_a_link_to_the_gateway(monkeypatch, tmp_path):
+    client, _ = gateway_client(monkeypatch, tmp_path)
+    navigation = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+
+    async with client:
+        response = await client.get("/", headers=navigation)
+        assert response.url.path == "/auth/login.html"
+        assert response.status == 200
+        assert "Sign in to ComfyUI" in await response.text()
+        assert (await client.get("/auth/login.html", headers={"Sec-Fetch-Site": "cross-site"})).status == 403
+        assert (await client.post("/auth/login", headers=navigation, json={})).status == 403
+        assert (await client.get("/queue", headers=navigation)).status == 401
+
+
+@pytest.mark.asyncio
 async def test_workflow_permissions_include_revocable_public_and_named_grants(monkeypatch, tmp_path):
     client, headers = gateway_client(monkeypatch, tmp_path)
     url = "/auth/resources/alice/userdata/workflows/example.json"

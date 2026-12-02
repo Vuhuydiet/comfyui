@@ -204,12 +204,17 @@ def is_loopback(host):
     return loopback
 
 
-def create_origin_only_middleware():
+def create_origin_only_middleware(*, allow_gateway_login=False):
     @web.middleware
     async def origin_only_middleware(request: web.Request, handler):
-        if 'Sec-Fetch-Site' in request.headers:
-            sec_fetch_site = request.headers['Sec-Fetch-Site']
-            if sec_fetch_site == 'cross-site':
+        if request.headers.get("Sec-Fetch-Site") == "cross-site":
+            if not (
+                allow_gateway_login
+                and request.method in {"GET", "HEAD"}
+                and request.path == "/auth/login.html"
+                and request.headers.get("Sec-Fetch-Mode") == "navigate"
+                and request.headers.get("Sec-Fetch-Dest") == "document"
+            ):
                 return web.Response(status=403)
         #this code is used to prevent the case where a random website can queue comfy workflows by making a POST to 127.0.0.1 which browsers don't prevent for some dumb reason.
         #in that case the Host and Origin hostnames won't match
@@ -304,7 +309,7 @@ class PromptServer():
         if args.enable_cors_header:
             middlewares.append(create_cors_middleware(args.enable_cors_header))
         else:
-            middlewares.append(create_origin_only_middleware())
+            middlewares.append(create_origin_only_middleware(allow_gateway_login=self.auth_manager.enabled))
 
         if args.offline:
             middlewares.append(create_block_external_middleware())
