@@ -2,12 +2,17 @@
 
 import asyncio
 import hashlib
+import json
 import logging
 import stat
 import threading
+import uuid
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 import aiohttp
+
+from protocol import BinaryEventTypes
 
 
 def worker_key(username):
@@ -49,21 +54,56 @@ class WorkflowWorkers:
             self._cancel_requested = True
             return True
 
-    def execute(self, username, payload):
+    def execute(self, username, payload, event_sink=None):
         prompt_id = payload["prompt_id"]
         with self._lock:
             self._prompt_id = prompt_id
             self._cancel_requested = False
         try:
-            return asyncio.run(self._execute(username, payload))
+            return asyncio.run(self._execute(username, payload, event_sink))
         finally:
             with self._lock:
                 self._prompt_id = None
                 self._cancel_requested = False
 
-    async def _execute(self, username, payload):
+    @staticmethod
+    async def _forward_events(socket, prompt_id, sink):
+        async for message in socket:
+            if message.type == aiohttp.WSMsgType.TEXT:
+                try:
+                    envelope = json.loads(message.data)
+                except ValueError:
+                    continue
+                if not isinstance(envelope, dict):
+                    continue
+                event, data = envelope.get("type"), envelope.get("data")
+                if (event in ("executing", "executed", "progress", "progress_state", "execution_cached")
+                        and isinstance(data, dict) and data.get("prompt_id") == prompt_id
+                        and (event != "executing" or data.get("node") is not None)):
+                    sink(event, data)
+            elif message.type == aiohttp.WSMsgType.BINARY and len(message.data) > 4:
+                event = int.from_bytes(message.data[:4], "big")
+                if event in (BinaryEventTypes.PREVIEW_IMAGE, BinaryEventTypes.PREVIEW_IMAGE_WITH_METADATA, BinaryEventTypes.TEXT):
+                    sink(event, message.data[4:])
+
+    async def _execute(self, username, payload, event_sink):
         prompt_id = payload["prompt_id"]
-        async with self.client(username) as client:
+        async with self.client(username) as client, AsyncExitStack() as stack:
+            if event_sink is not None:
+                client_id = uuid.uuid4().hex
+                try:
+                    socket = await stack.enter_async_context(client.ws_connect("/ws", params={"clientId": client_id}))
+                except (aiohttp.ClientError, TimeoutError):
+                    logging.warning("Workflow worker live events are unavailable")
+                else:
+                    payload = {**payload, "client_id": client_id}
+                    relay = asyncio.create_task(self._forward_events(socket, prompt_id, event_sink))
+
+                    async def close_relay():
+                        relay.cancel()
+                        await asyncio.gather(relay, return_exceptions=True)
+
+                    stack.push_async_callback(close_relay)
             try:
                 async with client.post("/prompt", json=payload, allow_redirects=False) as response:
                     if response.status == 400:
@@ -112,13 +152,18 @@ def run_worker_queue(queue, server, workers):
         _, prompt_id, prompt, extra_data, targets, sensitive = item
         owner = server.prompt_owners[prompt_id]
         client_id = sensitive.get("client_id")
+        event_sink = None
+        if client_id is not None:
+            def event_sink(event, data, sid=client_id):
+                server.send_sync(event, data, sid)
+            server.send_sync("execution_start", {"prompt_id": prompt_id}, client_id)
         payload = {
             "prompt_id": prompt_id, "prompt": prompt,
             "extra_data": {**extra_data, **sensitive, "client_id": None},
             "partial_execution_targets": targets,
         }
         try:
-            result = workers.execute(owner, payload)
+            result = workers.execute(owner, payload, event_sink)
         except (aiohttp.ClientError, ConnectionError, TimeoutError, ValueError):
             logging.exception("Isolated workflow dispatch failed")
             result = {"error": "Isolated workflow worker is unavailable"}
@@ -137,5 +182,6 @@ def run_worker_queue(queue, server, workers):
         )
         if client_id is not None:
             for event, data in messages:
-                server.send_sync(event, data, client_id)
+                if event in ("execution_error", "execution_interrupted", "execution_success"):
+                    server.send_sync(event, data, client_id)
             server.send_sync("executing", {"node": None, "prompt_id": prompt_id}, client_id)

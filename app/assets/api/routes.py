@@ -22,7 +22,6 @@ from pydantic import ValidationError
 
 import folder_paths
 from app import user_manager
-from app.auth import AUTH_MANAGER_KEY, AUTH_USER_KEY
 from app.assets import mode
 from app.assets.api import schemas_in, schemas_out
 from app.assets.services import schemas
@@ -134,41 +133,6 @@ def register_assets_routes(
         USER_MANAGER = user_manager_instance
         _ASSETS_ENABLED = True
     app.add_routes(ROUTES)
-
-
-def _resource_key(path: str) -> str:
-    return "file:" + os.path.realpath(path)
-
-
-def _principal(request: web.Request) -> dict[str, Any] | None:
-    return request.get(AUTH_USER_KEY)
-
-
-def _asset_allowed(request: web.Request, path: str, permission: str = "read") -> bool:
-    if AUTH_MANAGER_KEY not in request.app:
-        return True
-    auth_manager = request.app[AUTH_MANAGER_KEY]
-    if not path:
-        return False
-    principal = _principal(request)
-    if principal and principal.get("is_admin"):
-        return True
-    resource = _resource_key(path)
-    if auth_manager.resource_owner(resource) is None:
-        if permission != "read":
-            return False
-        try:
-            return os.path.commonpath((os.path.realpath(path), os.path.realpath(folder_paths.models_dir))) == os.path.realpath(folder_paths.models_dir)
-        except ValueError:
-            return False
-    if principal and auth_manager.can_access(resource, principal["username"], permission):
-        return True
-    return False
-
-
-def _register_asset_owner(request: web.Request, path: str | None) -> None:
-    if AUTH_MANAGER_KEY in request.app and AUTH_USER_KEY in request and path:
-        request.app[AUTH_MANAGER_KEY].register_resource(_resource_key(path), request[AUTH_USER_KEY]["username"])
 
 
 def _build_error_response(
@@ -519,8 +483,6 @@ async def list_assets_route(request: web.Request) -> web.Response:
                 records = records[: q.limit]
                 next_cursor = _encode_record_cursor(records[-1], sort, order)
 
-            records = [record for record in records if _asset_allowed(request, record.content.path)]
-
             preview_ids = sorted(
                 {record.preview_id for record in records if record.preview_id}
             )
@@ -568,8 +530,6 @@ async def get_asset_route(request: web.Request) -> web.Response:
                 f"AssetReference {reference_id} not found",
                 {"id": reference_id},
             )
-        if result.asset and not _asset_allowed(request, result.ref.file_path):
-            return _build_error_response(403, "FORBIDDEN", "You do not have access to this asset.", {"id": reference_id})
 
         payload = _build_asset_response(result, _resolve_preview_paths([result]))
     except ValueError as e:
@@ -602,8 +562,6 @@ async def download_asset_content(request: web.Request) -> web.Response:
         abs_path = result.abs_path
         content_type = result.content_type
         filename = result.download_name
-        if not _asset_allowed(request, abs_path):
-            return _build_error_response(403, "FORBIDDEN", "You do not have access to this asset.")
     except ValueError as ve:
         return _build_error_response(404, "ASSET_NOT_FOUND", str(ve))
     except NotImplementedError as nie:
@@ -710,7 +668,6 @@ async def create_asset_from_hash_route(request: web.Request) -> web.Response:
         )
 
     result = await _with_upload_preview(result)
-    _register_asset_owner(request, result.ref.file_path)
     asset = _build_asset_response(result, _resolve_preview_paths([result]))
     payload_out = schemas_out.AssetCreated(
         **asset.model_dump(),
@@ -806,7 +763,6 @@ async def upload_asset(request: web.Request) -> web.Response:
         return _build_error_response(500, "INTERNAL", "Unexpected server error.")
 
     result = await _with_upload_preview(result)
-    _register_asset_owner(request, result.ref.file_path)
     asset = _build_asset_response(result, _resolve_preview_paths([result]))
     payload_out = schemas_out.AssetCreated(
         **asset.model_dump(),
@@ -836,10 +792,6 @@ async def update_asset_route(request: web.Request) -> web.Response:
         )
 
     try:
-        if AUTH_MANAGER_KEY in request.app:
-            detail = get_asset_detail(reference_id=reference_id)
-            if not detail or not _asset_allowed(request, detail.ref.file_path, "write"):
-                return _build_error_response(403, "FORBIDDEN", "You do not have permission to update this asset.", {"id": reference_id})
         result = update_asset_metadata(
             reference_id=reference_id,
             name=body.name,
@@ -869,10 +821,6 @@ async def delete_asset_route(request: web.Request) -> web.Response:
     reference_id = str(uuid.UUID(request.match_info["id"]))
 
     try:
-        if AUTH_MANAGER_KEY in request.app:
-            detail = get_asset_detail(reference_id=reference_id)
-            if not detail or not _asset_allowed(request, detail.ref.file_path, "write"):
-                return _build_error_response(403, "FORBIDDEN", "You do not have permission to delete this asset.", {"id": reference_id})
         deleted = delete_asset_reference(
             reference_id=reference_id,
         )

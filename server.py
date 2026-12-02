@@ -61,7 +61,8 @@ if dependencies_available():
 
 from app import agent_host
 from app.user_manager import UserManager
-from app.auth import AUTH_MANAGER_KEY, AUTH_USER_KEY, AuthManager, auth_database_path, create_auth_middleware, load_auth_config, password_mode_enabled
+from app.auth import AUTH_USER_KEY, AuthManager, auth_database_path, create_auth_middleware, load_auth_config, password_mode_enabled
+from app.gateway_resources import add_gateway_resource_routes, add_worker_resource_routes
 from app.workflow_workers import WorkflowWorkers
 from app.model_manager import ModelFileManager
 from app.custom_node_manager import CustomNodeManager
@@ -272,7 +273,7 @@ class PromptServer():
             configured_auth_database = args.auth_database or auth_config.get("database") or "default"
         auth_path = auth_database_path(configured_auth_database,
                                        folder_paths.get_user_directory())
-        self.auth_manager = AuthManager(auth_path, folder_paths.get_user_directory())
+        self.auth_manager = AuthManager(auth_path)
         socket_directory = auth_config.get("worker_socket_directory")
         self.workflow_workers = WorkflowWorkers(socket_directory) if self.auth_manager.enabled and socket_directory else None
         if self.auth_manager.enabled and args.auth_delete_legacy_data:
@@ -293,7 +294,10 @@ class PromptServer():
 
         middlewares = [cache_control, deprecation_warning]
         if self.auth_manager.enabled:
-            middlewares.insert(0, create_auth_middleware(self.auth_manager, auth_config.get("browser_origin")))
+            middlewares.insert(0, create_auth_middleware(
+                self.auth_manager, auth_config.get("browser_origin"),
+                anonymous_health=auth_config.get("anonymous_health") is True,
+            ))
         if args.enable_compress_response_body:
             middlewares.append(compress_body)
 
@@ -310,9 +314,8 @@ class PromptServer():
 
         max_upload_size = round(args.max_upload_size * 1024 * 1024)
         self.app = web.Application(client_max_size=max_upload_size, middlewares=middlewares)
-        if self.auth_manager.enabled:
-            self.app[AUTH_MANAGER_KEY] = self.auth_manager
         self.sockets = dict()
+        self.socket_credentials = {}
         self.sockets_metadata = dict()
         self.web_root = (
             FrontendManager.init_frontend(args.front_end_version)
@@ -320,7 +323,8 @@ class PromptServer():
             else args.front_end_root
         )
         logging.info(f"[Prompt Server] web root: {self.web_root}")
-        self.asset_manager.register_routes(self.app, self.user_manager)
+        if not self.auth_manager.enabled:
+            self.asset_manager.register_routes(self.app, self.user_manager)
         self.asset_manager.set_event_sink(self.send_sync)
 
         def _job_create_times(prompt_ids):
@@ -380,23 +384,26 @@ class PromptServer():
                 return self.workflow_workers is not None and self.workflow_workers.cancel(prompt_id)
             return self.prompt_queue.interrupt_if_running(prompt_id)
 
-        async def _worker_resource(request, path):
-            principal = _request_principal(request)
-            if self.workflow_workers is None or principal is None:
+        async def _worker_resource(request, path, *, owner=None, pass_query=True, download=False):
+            if owner is None:
+                owner = request[AUTH_USER_KEY]["username"]
+            if self.workflow_workers is None:
                 raise web.HTTPServiceUnavailable(text="An isolated workflow worker is required")
             # Reconstruct the request from an allowlisted local path. Credentials,
             # forwarded headers and cookies belong exclusively to the gateway.
             headers = {name: request.headers[name] for name in ("Content-Type", "Sec-Fetch-Dest", "Range") if name in request.headers}
             try:
-                async with self.workflow_workers.client(principal["username"]) as upstream:
+                async with self.workflow_workers.client(owner) as upstream:
                     async with upstream.request(
-                        request.method, path, params=request.query, headers=headers,
+                        request.method, path, params=request.query if pass_query else None, headers=headers,
                         data=request.content if request.can_read_body else None, allow_redirects=False,
                     ) as reply:
                         response_headers = {name: reply.headers[name] for name in (
                             "Content-Type", "Content-Disposition", "Content-Range", "Accept-Ranges",
                         ) if name in reply.headers}
                         response_headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+                        if download:
+                            response_headers.update({"Content-Type": "application/octet-stream", "Content-Disposition": "attachment"})
                         response = web.StreamResponse(status=reply.status, headers=response_headers)
                         await response.prepare(request)
                         async for chunk in reply.content.iter_chunked(65536):
@@ -404,6 +411,11 @@ class PromptServer():
                         return response
             except (aiohttp.ClientError, ConnectionError, TimeoutError) as error:
                 raise web.HTTPServiceUnavailable(text="Isolated workflow worker is unavailable") from error
+
+        if self.auth_manager.enabled:
+            add_gateway_resource_routes(routes, self.auth_manager, self.user_manager, _worker_resource)
+        elif args.unix_socket:
+            add_worker_resource_routes(routes)
 
         @routes.get('/ws')
         async def websocket_handler(request):
@@ -419,9 +431,20 @@ class PromptServer():
             # Store WebSocket for backward compatibility
             previous = self.sockets.get(sid)
             self.sockets[sid] = ws
+            token = self.auth_manager.request_token(request) if principal is not None else None
+            if token is not None:
+                self.socket_credentials[sid] = token
             # Store metadata separately
             self.sockets_metadata[sid] = {"feature_flags": {}}
 
+            async def check_session():
+                while not ws.closed:
+                    await asyncio.sleep(2)
+                    if self.auth_manager.resolve_access_token(token) is None:
+                        await ws.close(code=1008, message=b"Session expired or revoked")
+                        return
+
+            session_check = asyncio.create_task(check_session()) if token is not None else None
             try:
                 if previous is not None:
                     await previous.close()
@@ -465,9 +488,13 @@ class PromptServer():
                         except Exception as e:
                             logging.error(f"Error processing WebSocket message: {e}")
             finally:
+                if session_check is not None:
+                    session_check.cancel()
+                    await asyncio.gather(session_check, return_exceptions=True)
                 if self.sockets.get(sid) is ws:
                     self.sockets.pop(sid, None)
                     self.sockets_metadata.pop(sid, None)
+                    self.socket_credentials.pop(sid, None)
             return ws
 
         @routes.get("/")
@@ -499,6 +526,8 @@ class PromptServer():
 
         @routes.get("/extensions")
         async def get_extensions(request):
+            if self.workflow_workers is not None:
+                return await _worker_resource(request, "/extensions", pass_query=False)
             files = glob.glob(os.path.join(
                 glob.escape(self.web_root), 'extensions/**/*.js'), recursive=True)
 
@@ -510,6 +539,15 @@ class PromptServer():
                     name) + "/" + os.path.relpath(f, dir).replace("\\", "/"), files)))
 
             return web.json_response(extensions)
+
+        if self.workflow_workers is not None:
+            @routes.get("/extensions/{name}/{asset:.+}")
+            async def worker_extension(request):
+                parts = [request.match_info["name"], *request.match_info["asset"].split("/")]
+                if any(part in {"", ".", ".."} or "%" in part or "\\" in part or "/" in part for part in parts):
+                    raise web.HTTPNotFound()
+                path = "/extensions/" + "/".join(urllib.parse.quote(part, safe="") for part in parts)
+                return await _worker_resource(request, path, pass_query=False)
 
         def get_dir_by_type(dir_type):
             if dir_type is None:
@@ -1444,6 +1482,24 @@ class PromptServer():
             json_data = await request.json()
             unload_models = json_data.get("unload_models", False)
             free_memory = json_data.get("free_memory", False)
+            if self.auth_manager.enabled:
+                if self.workflow_workers is None:
+                    raise web.HTTPServiceUnavailable(text="No isolated workflow workers configured")
+
+                async def release(username):
+                    try:
+                        async with self.workflow_workers.client(username) as client:
+                            async with client.post("/free", json={"unload_models": unload_models, "free_memory": free_memory},
+                                                   allow_redirects=False) as response:
+                                return response.status == 200
+                    except (aiohttp.ClientError, ConnectionError, TimeoutError):
+                        return False
+
+                owners = [account["username"] for account in self.auth_manager.list_accounts()
+                          if self.workflow_workers.socket_path(account["username"]) is not None]
+                results = await asyncio.gather(*(release(owner) for owner in owners))
+                failed = [owner for owner, success in zip(owners, results) if not success]
+                return web.json_response({"failed_workers": failed}, status=503 if failed else 200)
             if unload_models:
                 self.prompt_queue.set_flag("unload_models", unload_models)
             if free_memory:
@@ -1503,7 +1559,8 @@ class PromptServer():
         self.app.add_routes(api_routes)
         self.app.add_routes(self.routes)
         # Registered after the /api duplication above, so these exist only under /api.
-        self.deploy_to_cloud_routes.add_routes(self.app)
+        if not self.auth_manager.enabled:
+            self.deploy_to_cloud_routes.add_routes(self.app)
 
         # Add routes from web extensions.
         for name, dir in nodes.EXTENSION_WEB_DIRS.items():
@@ -1561,17 +1618,21 @@ class PromptServer():
         if self.auth_manager.enabled and sid is None:
             if event == "status":
                 for socket_id in list(self.sockets):
-                    owner = socket_id.partition(":")[0]
-                    await self.send_json(event, {"status": self.get_queue_info(owner)}, socket_id)
+                    principal = self.auth_manager.resolve_access_token(self.socket_credentials.get(socket_id))
+                    if principal is not None:
+                        owner = None if principal["is_admin"] else principal["username"]
+                        await self.send_json(event, {"status": self.get_queue_info(owner)}, socket_id)
             return
-        if event == BinaryEventTypes.UNENCODED_PREVIEW_IMAGE:
+        if self.auth_manager.enabled and self.auth_manager.resolve_access_token(self.socket_credentials.get(sid)) is None:
+            return
+        if isinstance(data, (bytes, bytearray)):
+            await self.send_bytes(event, data, sid)
+        elif event == BinaryEventTypes.UNENCODED_PREVIEW_IMAGE:
             await self.send_image(data, sid=sid)
         elif event == BinaryEventTypes.PREVIEW_IMAGE_WITH_METADATA:
             # data is (preview_image, metadata)
             preview_image, metadata = data
             await self.send_image_with_metadata(preview_image, metadata, sid=sid)
-        elif isinstance(data, (bytes, bytearray)):
-            await self.send_bytes(event, data, sid)
         else:
             await self.send_json(event, data, sid)
 

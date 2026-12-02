@@ -7,12 +7,13 @@ import shutil
 import logging
 import tempfile
 import mimetypes
+from pathlib import Path
 from aiohttp import web
 from urllib import parse
 from comfy.cli_args import args
 import folder_paths
 from .app_settings import AppSettings
-from .auth import AUTH_USER_KEY
+from .auth import AUTH_USER_KEY, valid_username
 from typing import TypedDict
 
 default_user = "default"
@@ -60,7 +61,7 @@ class UserManager():
     def get_request_user_id(self, request):
         if AUTH_USER_KEY in request:
             user = request[AUTH_USER_KEY]["username"]
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", user):
+            if not valid_username(user):
                 raise KeyError("Invalid authenticated user")
             return user
 
@@ -76,6 +77,15 @@ class UserManager():
 
         return user
 
+    def authenticated_profile_directory(self, username):
+        if not valid_username(username):
+            raise KeyError("Invalid authenticated user")
+        user_root = Path(folder_paths.get_user_directory()).resolve()
+        profile = user_root / "__gateway_profiles" / username.encode("ascii").hex()
+        if profile.resolve() != profile:
+            raise ValueError("Authenticated profile must not be a symlink")
+        return profile
+
     def get_request_user_filepath(self, request, file, type="userdata", create_dir=True):
         if type == "userdata":
             root_dir = folder_paths.get_user_directory()
@@ -83,6 +93,16 @@ class UserManager():
             raise KeyError("Unknown filepath type:" + type)
 
         user = self.get_request_user_id(request)
+        if AUTH_USER_KEY in request:
+            profile = self.authenticated_profile_directory(user)
+            target = (profile / parse.unquote(file)).resolve() if file is not None else profile
+            if not target.is_relative_to(profile):
+                raise web.HTTPForbidden(text="Invalid profile path")
+            if create_dir:
+                profile.mkdir(parents=True, exist_ok=True)
+                if target != profile:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+            return str(target)
         user_root = folder_paths.get_public_user_directory(user)
         if user_root is None:
             return None

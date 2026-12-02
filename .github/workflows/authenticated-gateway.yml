@@ -1,0 +1,32 @@
+name: Authenticated gateway smoke test
+
+on:
+  push:
+    branches: [authenticated-gateway]
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-workers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the CPU smoke image
+        run: |
+          source_dir=$(mktemp -d)
+          git archive HEAD | tar -x -C "$source_dir"
+          docker build -t comfyui-gateway-smoke -f - "$source_dir" <<'DOCKERFILE'
+          FROM python:3.12-slim-bookworm
+          RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 && rm -rf /var/lib/apt/lists/*
+          WORKDIR /opt/ComfyUI
+          COPY requirements.txt ./
+          RUN pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu && pip install --no-cache-dir -r requirements.txt
+          COPY . .
+          ENTRYPOINT ["python", "main.py"]
+          DOCKERFILE
+      - name: Check authenticated workflow execution and file isolation
+        run: python3 tests/gateway_worker_smoke.py comfyui-gateway-smoke

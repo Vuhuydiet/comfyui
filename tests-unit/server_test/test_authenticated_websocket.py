@@ -22,10 +22,10 @@ async def test_client_ids_are_scoped_to_the_authenticated_account(monkeypatch, t
     async with TestClient(TestServer(instance.app)) as client:
         async with (
             client.ws_connect("/ws?clientId=common", headers={
-                "Authorization": "Bearer " + instance.auth_manager.make_access_token("alice"),
+                "Authorization": "Bearer " + instance.auth_manager.issue_tokens("alice")[0],
             }) as alice,
             client.ws_connect("/ws?clientId=common", headers={
-                "Authorization": "Bearer " + instance.auth_manager.make_access_token("bob"),
+                "Authorization": "Bearer " + instance.auth_manager.issue_tokens("bob")[0],
             }) as bob,
         ):
             for socket in (alice, bob):

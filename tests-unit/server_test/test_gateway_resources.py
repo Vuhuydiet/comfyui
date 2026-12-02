@@ -1,0 +1,97 @@
+import asyncio
+import os
+import tempfile
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+import folder_paths
+import server
+from app.gateway_resources import add_worker_resource_routes
+from app.workflow_workers import worker_key
+
+
+def gateway_client(monkeypatch, tmp_path, **config):
+    monkeypatch.setattr(folder_paths, "user_directory", str(tmp_path / "user"))
+    monkeypatch.setattr(server.args, "auth_database", str(tmp_path / "auth.db"))
+    monkeypatch.setattr(server.args, "front_end_root", str(tmp_path))
+    gateway = server.PromptServer(asyncio.get_running_loop(), MagicMock(enabled=False),
+                                  auth_config={"mode": "password", **config})
+    gateway.auth_manager.add_routes(gateway.routes)
+    gateway.user_manager.add_routes(gateway.routes)
+    gateway.app.add_routes(gateway.routes)
+    headers = {}
+    for username in ("alice", "bob", "admin"):
+        gateway.auth_manager.create_user(username, "correct horse battery staple", is_admin=username == "admin")
+        headers[username] = {"Authorization": "Bearer " + gateway.auth_manager.issue_tokens(username)[0]}
+    return TestClient(TestServer(gateway.app)), headers
+
+
+@pytest.mark.asyncio
+async def test_workflow_permissions_include_revocable_public_and_named_grants(monkeypatch, tmp_path):
+    client, headers = gateway_client(monkeypatch, tmp_path)
+    url = "/auth/resources/alice/userdata/workflows/example.json"
+    grant = {"owner": "alice", "resource": "userdata:workflows/example.json"}
+
+    async with client:
+        response = await client.post("/userdata/workflows%2Fexample.json", headers=headers["alice"], data=b'{"value":1}')
+        assert response.status == 200
+        assert (await client.get(url)).status == 401
+        assert (await client.get(url, headers=headers["bob"])).status == 403
+        assert (await client.get(url, headers=headers["admin"])).status == 200
+        assert (await client.post("/auth/acl", json={**grant, "public_read": True}, headers=headers["bob"])).status == 403
+        assert (await client.post("/auth/acl", json={**grant, "public_read": True}, headers=headers["alice"])).status == 204
+        response = await client.get(url)
+        assert response.status == 200
+        assert response.headers["Content-Disposition"] == "attachment"
+        assert await response.json(content_type=None) == {"value": 1}
+        assert (await client.put(url, data=b"new", headers=headers["bob"])).status == 403
+        assert (await client.delete("/auth/acl", params=grant, headers=headers["alice"])).status == 204
+        assert (await client.get(url)).status == 401
+
+        body = {**grant, "subject": "bob", "permission": "write"}
+        assert (await client.post("/auth/acl", json=body, headers=headers["alice"])).status == 204
+        assert (await client.put(url, data=b'{"value":2}', headers=headers["bob"])).status == 204
+        assert (await client.get("/auth/resources/alice/userdata", headers=headers["bob"])).status == 403
+        response = await client.get("/auth/resources/alice/userdata", headers=headers["admin"])
+        assert await response.json() == {"files": ["workflows/example.json"]}
+        response = await client.get("/userdata/workflows%2Fexample.json", headers=headers["alice"])
+        assert await response.json(content_type=None) == {"value": 2}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Worker sockets require Unix")
+@pytest.mark.asyncio
+async def test_worker_files_can_be_shared_through_the_gateway(monkeypatch, tmp_path):
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "private.txt").write_text("worker file")
+    (output / "alias.txt").symlink_to(output / "private.txt")
+    monkeypatch.setattr(folder_paths, "output_directory", str(output))
+    with tempfile.TemporaryDirectory(prefix="comfy-files-", dir="/tmp") as directory:
+        routes = web.RouteTableDef()
+        add_worker_resource_routes(routes)
+        app = web.Application()
+        app.add_routes(routes)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        socket_dir = Path(directory) / worker_key("alice")
+        socket_dir.mkdir()
+        await web.UnixSite(runner, socket_dir / "comfyui.sock").start()
+        try:
+            client, headers = gateway_client(monkeypatch, tmp_path, worker_socket_directory=directory)
+            url = "/auth/resources/alice/output/private.txt"
+            async with client:
+                assert (await client.get(url, headers=headers["bob"])).status == 403
+                assert (await client.get(url, headers=headers["admin"])).status == 200
+                grant = {"resource": "output:private.txt", "subject": "bob", "permission": "write"}
+                assert (await client.post("/auth/acl", json=grant, headers=headers["alice"])).status == 204
+                assert (await client.put(url, data=b"updated", headers=headers["bob"])).status == 204
+                assert (output / "private.txt").read_bytes() == b"updated"
+                assert (await client.get("/auth/resources/alice/output/alias.txt", headers=headers["alice"])).status == 403
+                assert (await client.delete(url, headers=headers["admin"])).status == 204
+                assert not (output / "private.txt").exists()
+        finally:
+            await runner.cleanup()

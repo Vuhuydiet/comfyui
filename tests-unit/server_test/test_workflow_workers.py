@@ -53,8 +53,8 @@ async def test_workers_dispatch_to_the_authenticated_account(monkeypatch, tmp_pa
             gateway.app.add_routes(gateway.routes)
             for name in ("alice", "bob"):
                 gateway.auth_manager.create_user(name, "correct horse battery staple")
-            alice_headers = {"Authorization": "Bearer " + gateway.auth_manager.make_access_token("alice")}
-            bob_headers = {"Authorization": "Bearer " + gateway.auth_manager.make_access_token("bob")}
+            alice_headers = {"Authorization": "Bearer " + gateway.auth_manager.issue_tokens("alice")[0]}
+            bob_headers = {"Authorization": "Bearer " + gateway.auth_manager.issue_tokens("bob")[0]}
 
             async with TestClient(TestServer(gateway.app)) as client:
                 response = await client.get("/view", headers=alice_headers, params={"filename": "input.txt"})

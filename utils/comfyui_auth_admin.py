@@ -22,20 +22,11 @@ def main() -> None:
         parser.error("Passwords do not match")
 
     database = auth_database_path(args.database, args.user_directory)
-    manager = AuthManager(database, args.user_directory)
-    created = False
-    with manager._connection() as connection:
-        cursor = connection.execute(
-            "UPDATE auth_users SET password_hash = ?, enabled = 1, is_admin = 1, token_version = token_version + 1 WHERE username = ?",
-            (manager._hash_password(password), args.username),
-        )
-        created = cursor.rowcount == 0
-        connection.execute(
-            "UPDATE auth_refresh_tokens SET revoked = 1 WHERE username = ?",
-            (args.username,),
-        )
-    if created:
-        manager.create_user(args.username, password, is_admin=True)
+    manager = AuthManager(database)
+    try:
+        manager.reset_password(args.username, password, administrator=True)
+    except ValueError as error:
+        parser.error(str(error))
     sys.stdout.write(f"Administrator account reset: {args.username}\n")
 
 

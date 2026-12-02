@@ -11,9 +11,9 @@ proxy. Requests without a valid ComfyUI session or bearer token receive `401`.
 Authenticated users receive `403` when they lack permission. User data is
 stored below the profile directory selected from the authenticated username.
 
-The gateway does not trust `comfy-user` headers. Direct clients cannot select a
-profile by changing a request header when authentication is enabled.
-There is no platform.comfy.org account integration.
+Legacy `--multi-user` selects a profile using `comfy-user`. Password mode takes
+the profile from the authenticated account. It uses local accounts and ignores
+proxy identity headers, including `Tailscale-User-Login`.
 
 ## Test the gateway
 
@@ -25,19 +25,24 @@ Authentication is disabled by default. Use a JSON file selected with
   "mode": "password",
   "database": "default",
   "browser_origin": "https://comfy.example.net",
-  "worker_socket_directory": "/run/comfy-workers"
+  "worker_socket_directory": "/run/comfy-workers",
+  "anonymous_health": false
 }
 ```
 
 `default` stores the centralized authentication database as
 `<user-directory>/comfyui-auth.db`. Set `database` to an absolute path when the
 database should live on a separate persistent volume. The command-line flags
-`--auth-mode password` and `--auth-database PATH` provide the equivalent direct
-configuration.
+`--auth-mode password` and `--auth-database PATH` can set the mode and database
+directly. Use the file to configure worker sockets and browser origin. Set
+`anonymous_health` to `true` to expose the minimal `/health` response.
 
 Set `browser_origin` to the exact HTTPS origin browsers use when a local proxy
 terminates TLS. ComfyUI checks that origin for cookie-authenticated writes and
-WebSocket upgrades. Tailscale can limit access to the endpoint.
+WebSocket upgrades. For Tailscale Serve, bind the gateway to `127.0.0.1`, point
+Serve at that listener, and use the tailnet HTTPS URL as `browser_origin`. An
+HTTPS reverse proxy can use the same setup and must forward WebSocket upgrades.
+Use the proxy URL for browser and API login.
 
 ## Run a worker
 
@@ -87,15 +92,17 @@ COMFYUI_AUTH_BOOTSTRAP_PASSWORD='use-a-long-unique-password' \
 python main.py --auth-config gateway.json
 ```
 
-The database stores password hashes and refresh-token hashes. Passwords and
-tokens must not be committed to Git.
+The database stores salted password hashes and token hashes with restrictive
+local file permissions. Keep the database, passwords and tokens out of Git.
 
 ## Accounts and sessions
 
-Administrators can list and create accounts through `/auth/users`. Browser
-login uses an HttpOnly, Secure, SameSite cookie. API clients use the access
-token returned by `/auth/login` in an `Authorization: Bearer` header and rotate
-refresh tokens through `/auth/refresh`.
+Administrators list and create accounts through `/auth/users` and disable an
+account through `/auth/users/{username}/disable`. The browser login uses an
+eight-hour HttpOnly, Secure, SameSite cookie. API clients send the 15-minute
+access token from `/auth/login` as `Authorization: Bearer` and rotate it with
+`POST /auth/refresh` using the most recent `refresh_token`. Refresh records
+expire 30 days after login.
 
 Opening the ComfyUI root while signed out redirects to `/auth/login.html`, a
 self-contained login screen. The page uses the same cookie-backed login flow
@@ -107,21 +114,45 @@ Reset an administrator locally with filesystem access:
 python -m utils.comfyui_auth_admin --database default admin
 ```
 
-The reset invalidates access and refresh tokens for that account.
+The reset invalidates access and refresh tokens for that account. Users can
+change their own password through `POST /auth/password` with `current_password`
+and `new_password`. `POST /auth/logout` revokes the current session.
 
 ## Resource policy
 
-The gateway scopes settings, user data, and job lists to profiles. Worker file
-routes use the signed-in account's socket. A missing worker makes job and media
-requests return `503`. The gateway runs one worker job at a time, and
-administrators have global queue controls. The worker validates the workflow
-after submission. Results and terminal events return through the gateway.
+Workflows, settings, and worker files start private. Model weights are shared
+through read-only mounts. The gateway runs one worker job at a time and scopes
+job lists, progress and previews by account. Administrators have global queue
+controls. A missing worker makes job and media requests return `503`. The worker
+validates the graph after the gateway accepts the job, so graph validation
+errors arrive in job history and WebSocket events.
 
-Sharing and administrator access to files across worker mounts still need
-integration. Live worker previews, frontend extensions, and nodes that need
-network access or a host-side service also need additional work. The gateway
-keeps the active queue slot if it cannot confirm a worker job has finished.
-Restart the gateway with workers idle because the shared queue is in memory.
+Use `/auth/resources/{owner}/{kind}/{path}` to read, replace, or delete a file
+with `GET`, `PUT`, or `DELETE`. The kinds are `userdata`, `input`, `output`, and
+`temp`. Workflows use `userdata/workflows/…` and settings use
+`userdata/comfy.settings.json`. Owners and administrators can list files at
+`/auth/resources/{owner}/{kind}` and access any file in that account. Ordinary
+`/view` and `/userdata` requests continue to use the signed-in account.
+
+`POST /auth/acl` grants a named account read or write access to one path. For
+example, an owner can send this body to let `bob` read a workflow.
+
+```json
+{"resource":"userdata:workflows/example.json","subject":"bob","permission":"read"}
+```
+
+Administrators supply `owner` to manage another account. Set `public_read` to
+`true` and omit `subject` to create an anonymous download link at the resource
+URL. Only explicit public grants allow signed-out downloads. `GET /auth/acl`
+lists grants by `resource` and optional `owner`. `DELETE /auth/acl` uses the same
+query parameters plus `subject` for a named grant. Omit `subject` to revoke a
+public grant. Grants are attached to the specified path, so revoke them before
+reusing that path for unrelated content.
+
+Provision workers with the network and mounts their nodes require. The no-network
+example does not expose a host-side rendering service. The gateway keeps the
+active queue slot if it cannot confirm a job finished. Restart it with the
+workers idle because queue history is in memory.
 
 ## Migration
 
@@ -130,6 +161,9 @@ the application data mount. It deletes `user/default`, profile directories
 listed in `user/users.json`, and the registry itself. Restarting with the same
 auth database skips a completed reset. Shared input and output directories are
 outside that reset.
+Authenticated settings and workflows live under `user/__gateway_profiles`.
+Export anything you want to keep before deleting legacy profiles, then import
+it under the intended account.
 
 ## Disable during development
 
@@ -137,9 +171,10 @@ Omit `--auth-mode password` and do not set an authentication config with
 `"mode": "password"`. Existing single-user and `--multi-user` behavior then
 continues unchanged.
 
-## Current limitation
+## Check the boundary
 
-This first implementation intentionally does not authenticate from trusted
-reverse-proxy or `Tailscale-User-Login` identity headers. Tailscale may still
-restrict network reachability, but ComfyUI username/password authentication is
-required when the gateway is enabled.
+The Linux smoke test builds a disposable CPU image and uses two worker
+containers. It checks that an output from one account is absent from the other
+account's worker and that a gateway grant can be added and revoked. Run
+`python3 tests/gateway_worker_smoke.py IMAGE` against a local CPU image with
+`python main.py` as the image entry point.
