@@ -19,6 +19,7 @@ import time
 from comfy.cli_args import enables_dynamic_vram
 from app import governance
 from app import product_tips
+from app.auth import load_auth_config, password_mode_enabled
 from app.logger import setup_logger
 console_log_level = get_console_log_level(args.verbose)
 file_log_outputs = get_file_log_outputs(args.verbose)
@@ -39,6 +40,19 @@ from comfy_execution.progress import get_progress_state
 from comfy_execution.utils import get_executing_context
 from comfy_api import feature_flags
 import app.agent_host
+
+gateway_auth_config = load_auth_config(args.auth_config)
+gateway_mode = password_mode_enabled(args.auth_mode, gateway_auth_config)
+if gateway_mode:
+    # Workflow validation, node extensions and file discovery belong to the
+    # isolated worker. The gateway does not load extension code or need a GPU.
+    args.cpu = True
+    args.disable_assets = True
+    args.disable_all_custom_nodes = True
+    args.whitelist_custom_nodes = []
+    args.disable_partner_nodes = True
+    args.enable_agent = False
+    args.enable_manager = False
 
 if __name__ == "__main__":
     #NOTE: These do not do anything on core ComfyUI, they are for custom nodes.
@@ -277,6 +291,7 @@ import comfy.model_management
 import comfyui_version
 import app.logger
 import hook_breaker_ac10a0
+from app.workflow_workers import run_worker_queue
 
 import comfy.memory_management
 import comfy.model_patcher
@@ -605,7 +620,7 @@ def start_comfyui(asyncio_loop=None):
     if not asyncio_loop:
         asyncio_loop = asyncio.new_event_loop()
         asyncio.set_event_loop(asyncio_loop)
-    prompt_server = server.PromptServer(asyncio_loop, asset_manager)
+    prompt_server = server.PromptServer(asyncio_loop, asset_manager, auth_config=gateway_auth_config)
 
     if args.enable_manager and not args.disable_manager_ui:
         comfyui_manager.start()
@@ -630,7 +645,12 @@ def start_comfyui(asyncio_loop=None):
     prompt_server.add_routes()
     hijack_progress(prompt_server)
 
-    threading.Thread(target=prompt_worker, daemon=True, args=(prompt_server.prompt_queue, prompt_server, asset_manager)).start()
+    if prompt_server.workflow_workers is not None:
+        threading.Thread(target=run_worker_queue, daemon=True, args=(
+            prompt_server.prompt_queue, prompt_server, prompt_server.workflow_workers,
+        )).start()
+    elif not prompt_server.auth_manager.enabled:
+        threading.Thread(target=prompt_worker, daemon=True, args=(prompt_server.prompt_queue, prompt_server, asset_manager)).start()
 
     if args.quick_test_for_ci:
         exit(0)

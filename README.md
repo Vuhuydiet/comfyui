@@ -118,6 +118,7 @@ _psst, we're hiring:_ [comfy.org/careers](https://www.comfy.org/careers)
 | --- | --- |
 | Documentation | https://docs.comfy.org |
 | Installing (this repo) | [docs/installation.md](docs/installation.md) |
+| Authenticated self-hosting | [docs/authenticated-gateway.md](docs/authenticated-gateway.md) |
 | Keyboard shortcuts | https://docs.comfy.org/interface/shortcuts |
 | Launch / startup flags | https://docs.comfy.org/development/comfyui-server/startup-flags |
 | Changelog | https://docs.comfy.org/changelog |
