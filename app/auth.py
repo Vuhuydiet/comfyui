@@ -25,7 +25,6 @@ from aiohttp import web
 from yarl import URL
 
 AUTH_USER_KEY = web.AppKey("comfy.auth_user", dict)
-AUTH_PUBLIC_READ_KEY = web.AppKey("comfy.auth_public_read", bool)
 AUTH_MANAGER_KEY = web.AppKey["AuthManager"]("comfy.auth_manager")
 
 
@@ -55,9 +54,6 @@ def create_auth_middleware(auth_manager: "AuthManager", browser_origin: str | No
         if principal is None:
             if path == "/" and request.method in {"GET", "HEAD"}:
                 raise web.HTTPFound("/auth/login.html", headers={"Cache-Control": "no-store"})
-            if path in {"/view", "/api/view"}:
-                request[AUTH_PUBLIC_READ_KEY] = True
-                return await handler(request)
             if path in {"/ws", "/api/ws"}:
                 return web.Response(status=401, text="Authentication required")
             return web.json_response({"error": "Authentication required"}, status=401)
@@ -489,3 +485,10 @@ def load_auth_config(path: str | None) -> dict[str, Any]:
     if not isinstance(config, dict):
         raise ValueError("Authentication configuration must be a JSON object")
     return config
+
+
+def password_mode_enabled(cli_mode, config):
+    mode = config.get("mode", "disabled") if cli_mode == "disabled" else cli_mode
+    if mode not in ("disabled", "password"):
+        raise ValueError(f"Unsupported authentication mode: {mode}")
+    return mode == "password"

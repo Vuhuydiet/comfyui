@@ -61,7 +61,8 @@ if dependencies_available():
 
 from app import agent_host
 from app.user_manager import UserManager
-from app.auth import AUTH_MANAGER_KEY, AUTH_PUBLIC_READ_KEY, AUTH_USER_KEY, AuthManager, auth_database_path, create_auth_middleware, load_auth_config
+from app.auth import AUTH_MANAGER_KEY, AUTH_USER_KEY, AuthManager, auth_database_path, create_auth_middleware, load_auth_config, password_mode_enabled
+from app.workflow_workers import WorkflowWorkers
 from app.model_manager import ModelFileManager
 from app.custom_node_manager import CustomNodeManager
 from app.subgraph_manager import SubgraphManager
@@ -259,21 +260,21 @@ def create_block_external_middleware():
 
 
 class PromptServer():
-    def __init__(self, loop, asset_manager: "AssetManager"):
+    def __init__(self, loop, asset_manager: "AssetManager", *, auth_config=None):
         PromptServer.instance = self
 
         self.asset_manager = asset_manager
         self.user_manager = UserManager()
-        auth_config = load_auth_config(args.auth_config)
-        auth_mode = args.auth_mode if args.auth_mode != "disabled" else auth_config.get("mode", "disabled")
-        if auth_mode not in {"disabled", "password"}:
-            raise ValueError(f"Unsupported authentication mode: {auth_mode}")
+        if auth_config is None:
+            auth_config = load_auth_config(args.auth_config)
         configured_auth_database = None
-        if auth_mode == "password":
+        if password_mode_enabled(args.auth_mode, auth_config):
             configured_auth_database = args.auth_database or auth_config.get("database") or "default"
         auth_path = auth_database_path(configured_auth_database,
                                        folder_paths.get_user_directory())
         self.auth_manager = AuthManager(auth_path, folder_paths.get_user_directory())
+        socket_directory = auth_config.get("worker_socket_directory")
+        self.workflow_workers = WorkflowWorkers(socket_directory) if self.auth_manager.enabled and socket_directory else None
         if self.auth_manager.enabled and args.auth_delete_legacy_data:
             self.auth_manager.delete_legacy_data(folder_paths.get_user_directory())
         self.model_file_manager = ModelFileManager()
@@ -332,7 +333,7 @@ class PromptServer():
                 )
             return get_job_create_times(prompt_ids, running, queued, history)
 
-        if dependencies_available():
+        if dependencies_available() and not self.auth_manager.enabled:
             self.asset_export_manager = AssetExportManager(
                 list_job_files=list_job_export_files,
                 get_asset_file=get_export_file,
@@ -374,23 +375,35 @@ class PromptServer():
                 return history
             return {prompt_id: item for prompt_id, item in history.items() if _visible_prompt(request, prompt_id)}
 
-        def _file_resource(path):
-            return "file:" + os.path.realpath(path)
+        def _interrupt_prompt(prompt_id):
+            if self.auth_manager.enabled:
+                return self.workflow_workers is not None and self.workflow_workers.cancel(prompt_id)
+            return self.prompt_queue.interrupt_if_running(prompt_id)
 
-        def _authorize_file(request, path, permission="read"):
-            if not self.auth_manager.enabled:
-                return True
+        async def _worker_resource(request, path):
             principal = _request_principal(request)
-            if principal and principal.get("is_admin"):
-                return True
-            username = principal["username"] if principal else None
-            if username and self.auth_manager.can_access(_file_resource(path), username, permission):
-                return True
-            return bool(
-                permission == "read"
-                and request.get(AUTH_PUBLIC_READ_KEY)
-                and self.auth_manager.can_access(_file_resource(path), None, "read")
-            )
+            if self.workflow_workers is None or principal is None:
+                raise web.HTTPServiceUnavailable(text="An isolated workflow worker is required")
+            # Reconstruct the request from an allowlisted local path. Credentials,
+            # forwarded headers and cookies belong exclusively to the gateway.
+            headers = {name: request.headers[name] for name in ("Content-Type", "Sec-Fetch-Dest", "Range") if name in request.headers}
+            try:
+                async with self.workflow_workers.client(principal["username"]) as upstream:
+                    async with upstream.request(
+                        request.method, path, params=request.query, headers=headers,
+                        data=request.content if request.can_read_body else None, allow_redirects=False,
+                    ) as reply:
+                        response_headers = {name: reply.headers[name] for name in (
+                            "Content-Type", "Content-Disposition", "Content-Range", "Accept-Ranges",
+                        ) if name in reply.headers}
+                        response_headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+                        response = web.StreamResponse(status=reply.status, headers=response_headers)
+                        await response.prepare(request)
+                        async for chunk in reply.content.iter_chunked(65536):
+                            await response.write(chunk)
+                        return response
+            except (aiohttp.ClientError, ConnectionError, TimeoutError) as error:
+                raise web.HTTPServiceUnavailable(text="Isolated workflow worker is unavailable") from error
 
         @routes.get('/ws')
         async def websocket_handler(request):
@@ -525,12 +538,8 @@ class PromptServer():
                 return a.hexdigest() == b.hexdigest()
             return False
 
-        def image_upload(post, image_save_function=None, request=None):
-            resp, _, filepath = store_image_upload(post, image_save_function)
-            if filepath and self.auth_manager.enabled:
-                principal = _request_principal(request)
-                if principal:
-                    self.auth_manager.register_resource(_file_resource(filepath), principal["username"])
+        def image_upload(post, image_save_function=None):
+            resp, _, _ = store_image_upload(post, image_save_function)
             return resp if isinstance(resp, web.Response) else web.json_response(resp)
 
         def store_image_upload(post, image_save_function=None):
@@ -603,12 +612,10 @@ class PromptServer():
 
         @routes.post("/upload/image")
         async def upload_image(request):
+            if self.auth_manager.enabled:
+                return await _worker_resource(request, "/upload/image")
             post = await request.post()
             resp, view, filepath = store_image_upload(post)
-            if filepath and self.auth_manager.enabled:
-                principal = _request_principal(request)
-                if principal:
-                    self.auth_manager.register_resource(_file_resource(filepath), principal["username"])
             if view is not None:
                 preview_id = await generate_upload_preview(view.asset.id, filepath, view.asset.preview_id)
                 live_previews = get_preview_file_paths([preview_id]) if preview_id else {}
@@ -624,6 +631,8 @@ class PromptServer():
 
         @routes.post("/upload/mask")
         async def upload_mask(request):
+            if self.auth_manager.enabled:
+                return await _worker_resource(request, "/upload/mask")
             post = await request.post()
 
             def image_save_function(image, post, filepath):
@@ -666,10 +675,12 @@ class PromptServer():
                         original_pil.putalpha(new_alpha)
                         original_pil.save(filepath, compress_level=4, pnginfo=metadata)
 
-            return image_upload(post, image_save_function, request)
+            return image_upload(post, image_save_function)
 
         @routes.get("/view")
         async def view_image(request):
+            if self.auth_manager.enabled:
+                return await _worker_resource(request, "/view")
             if "filename" in request.rel_url.query:
                 filename = request.rel_url.query["filename"]
 
@@ -716,8 +727,6 @@ class PromptServer():
                     file = os.path.join(output_dir, filename)
 
                 if os.path.isfile(file):
-                    if not _authorize_file(request, file):
-                        return web.Response(status=403)
                     if 'preview' in request.rel_url.query:
                         with Image.open(file) as img:
                             preview_info = request.rel_url.query['preview'].split(';')
@@ -967,6 +976,8 @@ class PromptServer():
 
         @routes.get("/object_info")
         async def get_object_info(request):
+            if self.auth_manager.enabled:
+                return await _worker_resource(request, "/object_info")
             self.asset_manager.ensure_scan_started()
             with folder_paths.cache_helper:
                 out = {}
@@ -980,6 +991,11 @@ class PromptServer():
 
         @routes.get("/object_info/{node_class}")
         async def get_object_info_node(request):
+            if self.auth_manager.enabled:
+                node_class = urllib.parse.quote(request.match_info["node_class"], safe="")
+                if node_class in {".", ".."}:
+                    raise web.HTTPNotFound()
+                return await _worker_resource(request, "/object_info/" + node_class)
             node_class = request.match_info.get("node_class", None)
             out = {}
             if (node_class is not None) and (node_class in nodes.NODE_CLASS_MAPPINGS):
@@ -1133,7 +1149,7 @@ class PromptServer():
                 # Atomic: only interrupts if the job is still the one running,
                 # so a cancel can't land on a prompt that started in the gap
                 # since the snapshot above. Returns whether it actually fired.
-                return self.prompt_queue.interrupt_if_running(prompt_id)
+                return _interrupt_prompt(prompt_id)
 
             def dequeue(prompt_id):
                 logging.info(f"Cancelling pending prompt {prompt_id}")
@@ -1257,7 +1273,12 @@ class PromptServer():
         async def post_prompt(request):
             logging.info("got prompt")
             json_data =  await request.json()
-            json_data = self.trigger_on_prompt(json_data)
+            if self.auth_manager.enabled:
+                principal = _request_principal(request)
+                if self.workflow_workers is None or self.workflow_workers.socket_path(principal["username"]) is None:
+                    raise web.HTTPServiceUnavailable(text="An isolated workflow worker is required")
+            else:
+                json_data = self.trigger_on_prompt(json_data)
 
             if "number" in json_data:
                 number = float(json_data['number'])
@@ -1291,9 +1312,14 @@ class PromptServer():
                 if "partial_execution_targets" in json_data:
                     partial_execution_targets = json_data["partial_execution_targets"]
 
-                self.node_replace_manager.apply_replacements(prompt)
-
-                valid = await execution.validate_prompt(prompt_id, prompt, partial_execution_targets)
+                if self.auth_manager.enabled:
+                    if not isinstance(prompt, dict) or not prompt:
+                        raise web.HTTPBadRequest(text="Prompt must be a non-empty object")
+                    # Validation calls node code. Only the worker may do this.
+                    valid = (True, None, partial_execution_targets, {})
+                else:
+                    self.node_replace_manager.apply_replacements(prompt)
+                    valid = await execution.validate_prompt(prompt_id, prompt, partial_execution_targets)
                 extra_data = {}
                 if "extra_data" in json_data:
                     extra_data = json_data["extra_data"]
@@ -1380,7 +1406,13 @@ class PromptServer():
                     return web.json_response({"error": "Administrator access required"}, status=403)
                 if not _visible_prompt(request, prompt_id):
                     return web.json_response({"error": "Forbidden"}, status=403)
-                self.prompt_queue.interrupt_if_running(prompt_id)
+                _interrupt_prompt(prompt_id)
+                return web.Response(status=200)
+            if self.auth_manager.enabled:
+                running, _ = self.prompt_queue.get_current_queue_volatile()
+                for item in running:
+                    if not prompt_id or item[1] == prompt_id:
+                        _interrupt_prompt(item[1])
                 return web.Response(status=200)
             if prompt_id:
                 currently_running, _ = self.prompt_queue.get_current_queue()
@@ -1440,31 +1472,6 @@ class PromptServer():
     async def setup(self):
         timeout = aiohttp.ClientTimeout(total=None) # no timeout
         self.client_session = aiohttp.ClientSession(timeout=timeout)
-
-    def register_prompt_outputs(self, prompt_id, history_result):
-        if not self.auth_manager.enabled:
-            return
-        owner = self.prompt_owners.get(prompt_id)
-        if owner is None:
-            return
-
-        def visit(value):
-            if isinstance(value, dict):
-                filename = value.get("filename")
-                if isinstance(filename, str):
-                    output_type = value.get("type", "output")
-                    directory = folder_paths.get_directory_by_type(output_type)
-                    if directory:
-                        path = os.path.abspath(os.path.join(directory, value.get("subfolder", ""), filename))
-                        if os.path.isfile(path):
-                            self.auth_manager.register_resource("file:" + os.path.realpath(path), owner)
-                for child in value.values():
-                    visit(child)
-            elif isinstance(value, list):
-                for child in value:
-                    visit(child)
-
-        visit(history_result)
 
     def add_routes(self):
         # The comfy-agent host mounts its own /api/agent and /api/workflows
@@ -1692,6 +1699,14 @@ class PromptServer():
     async def start_multi_address(self, addresses, call_on_start=None, verbose=True):
         runner = web.AppRunner(self.app, access_log=None)
         await runner.setup()
+        if args.unix_socket:
+            if os.path.lexists(args.unix_socket):
+                raise OSError(errno.EADDRINUSE, "Worker socket path already exists", args.unix_socket)
+            site = web.UnixSite(runner, args.unix_socket)
+            await site.start()
+            os.chmod(args.unix_socket, 0o600)
+            logging.info("Listening on Unix socket %s", args.unix_socket)
+            return
         ssl_ctx = None
         scheme = "http"
         if args.tls_keyfile and args.tls_certfile:

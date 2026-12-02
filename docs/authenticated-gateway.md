@@ -1,8 +1,7 @@
 # Authenticated gateway
 
-The authenticated gateway is an opt-in prototype. Use a disposable data mount
-for local testing. A shared deployment requires isolation for workflow jobs
-before users can safely keep private inputs and outputs on the same instance.
+The authenticated gateway uses one private workflow worker per account. Use a
+disposable data mount while verifying worker provisioning and permissions.
 
 ## Threat model
 
@@ -25,7 +24,8 @@ Authentication is disabled by default. Use a JSON file selected with
 {
   "mode": "password",
   "database": "default",
-  "browser_origin": "https://comfy.example.net"
+  "browser_origin": "https://comfy.example.net",
+  "worker_socket_directory": "/run/comfy-workers"
 }
 ```
 
@@ -38,6 +38,45 @@ configuration.
 Set `browser_origin` to the exact HTTPS origin browsers use when a local proxy
 terminates TLS. ComfyUI checks that origin for cookie-authenticated writes and
 WebSocket upgrades. Tailscale can limit access to the endpoint.
+
+## Run a worker
+
+Run the gateway and workers as separate processes. Provision one rootless
+Podman container per account, using an image built from this checkout with the
+runtime and any approved custom nodes installed. The gateway needs access to
+the worker socket directory and its own auth and profile data. Each worker
+needs only its own socket subdirectory and writable file storage, plus a
+read-only mount of the shared models. Never mount the gateway data directory,
+another account's files, or a container runtime socket into a worker.
+
+For a disposable CPU test on Linux, set `username`, `sockets`, `profiles`,
+`models`, and `worker_image` to the account and local paths for the instance.
+Keep the socket directory path short to fit Unix socket address limits.
+
+```sh
+key=$(printf '%s' "$username" | sha256sum | cut -c1-24)
+install -d -m 700 "$sockets/$key" "$profiles/$key" \
+  "$profiles/$key/input" "$profiles/$key/output" \
+  "$profiles/$key/user" "$profiles/$key/previews"
+podman run --rm --pull=never --network=none --userns=keep-id \
+  --cap-drop=all --security-opt=no-new-privileges --read-only \
+  --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,nosuid,nodev \
+  -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
+  -v "$sockets/$key:/run/comfy-worker:rw" \
+  -v "$profiles/$key:/worker:rw" \
+  -v "$models:/opt/ComfyUI/models:ro" \
+  --entrypoint python "$worker_image" /opt/ComfyUI/main.py \
+  --unix-socket /run/comfy-worker/comfyui.sock \
+  --cpu --offline --disable-assets --disable-auto-launch \
+  --input-directory /worker/input --output-directory /worker/output \
+  --user-directory /worker/user --previews-directory /worker/previews \
+  --temp-directory /tmp/comfy-worker
+```
+
+Run only one worker against each socket directory. After a worker exits, remove
+its stale socket before restarting it. A CUDA setup also needs the host's GPU
+device mapping. Verify the mount and device configuration on a disposable host
+before using it with production data.
 
 Create the first administrator through environment variables on the first
 startup. Remove them after the account is created.
@@ -72,12 +111,17 @@ The reset invalidates access and refresh tokens for that account.
 
 ## Resource policy
 
-The HTTP gateway scopes settings, user data, and job lists to profiles.
-Administrators have global queue controls. `/auth/acl` stores grants for the
-file-serving routes that consult the auth database. Workflows still run with
-the server process's filesystem access, including shared input and output
-directories. End-to-end ACL enforcement and administrator access to every
-user-owned resource are incomplete.
+The gateway scopes settings, user data, and job lists to profiles. Worker file
+routes use the signed-in account's socket. A missing worker makes job and media
+requests return `503`. The gateway runs one worker job at a time, and
+administrators have global queue controls. The worker validates the workflow
+after submission. Results and terminal events return through the gateway.
+
+Sharing and administrator access to files across worker mounts still need
+integration. Live worker previews, frontend extensions, and nodes that need
+network access or a host-side service also need additional work. The gateway
+keeps the active queue slot if it cannot confirm a worker job has finished.
+Restart the gateway with workers idle because the shared queue is in memory.
 
 ## Migration
 
