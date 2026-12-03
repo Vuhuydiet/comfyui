@@ -12,10 +12,11 @@ class InternalRoutes:
     Check README.md for more information.
     '''
 
-    def __init__(self, prompt_server):
+    def __init__(self, prompt_server, *, input_files=None):
         self.routes: web.RouteTableDef = web.RouteTableDef()
         self._app: Optional[web.Application] = None
         self.prompt_server = prompt_server
+        self.input_files = input_files
         self.terminal_service = TerminalService(prompt_server)
 
     def setup_routes(self):
@@ -54,6 +55,8 @@ class InternalRoutes:
         @self.routes.get('/files/{directory_type}')
         async def get_files(request: web.Request) -> web.Response:
             directory_type = request.match_info['directory_type']
+            if directory_type == "input" and self.input_files is not None:
+                return await self.input_files(request)
             if directory_type not in ("output", "input", "temp"):
                 return web.json_response({"error": "Invalid directory type"}, status=400)
 

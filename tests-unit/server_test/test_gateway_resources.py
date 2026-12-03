@@ -58,8 +58,16 @@ async def test_browser_can_follow_a_link_to_the_gateway(monkeypatch, tmp_path):
         assert response.url.path == "/auth/login.html"
         response = await client.get("/auth/account", headers=browser)
         assert response.status == 200
-        assert "Change password" in await response.text()
+        html = await response.text()
+        assert "Change password" in html
+        assert 'data-page="sharing"' not in html
         assert response.headers["X-Frame-Options"] == "SAMEORIGIN"
+        response = await client.get("/auth/share", allow_redirects=False)
+        assert response.status == 302
+        response = await client.get("/auth/share", headers=headers["alice"])
+        assert response.status == 200
+        assert response.headers["X-Frame-Options"] == "SAMEORIGIN"
+        assert 'id="grant-form"' in await response.text()
         assert (await client.get("/auth/ui/account.js")).status == 401
         assert (await client.get("/auth/ui/account.js", headers=browser)).status == 403
         assert (await client.get("/auth/ui/account.js", headers=headers["alice"])).status == 200
@@ -79,6 +87,52 @@ async def test_existing_frontend_does_not_load_gateway_controls(monkeypatch, tmp
         assert response.status == 200
         assert await response.text() == "ComfyUI frontend"
         assert (await client.get("/auth/account")).status == 404
+        assert (await client.get("/auth/share")).status == 404
+        assert (await client.get("/auth/jobs/no-job/files")).status == 404
+
+
+@pytest.mark.asyncio
+async def test_job_files_use_the_job_owner_and_exact_paths(monkeypatch, tmp_path):
+    client, headers = gateway_client(monkeypatch, tmp_path)
+    gateway = server.PromptServer.instance
+    for owner in ("alice", "bob"):
+        job_id = f"{owner}-job"
+        gateway.prompt_owners[job_id] = owner
+        gateway.prompt_queue.history[job_id] = {
+            "prompt": (0, job_id, {}, {"create_time": 123}, []),
+            "outputs": {
+                "1": {"images": [
+                    {"filename": "same.png", "type": "output", "subfolder": "first"},
+                    {"filename": "same.png", "type": "output", "subfolder": "second"},
+                    {"filename": "same.png", "type": "temp", "subfolder": ""},
+                    {"filename": "../outside.png", "type": "output"},
+                    {"filename": "outside.png", "type": "output", "subfolder": "/absolute"},
+                ]},
+                "2": {"text": ["only text"]},
+            },
+        }
+    async with client:
+        url = "/auth/jobs/alice-job/files"
+        assert (await client.get(url)).status == 401
+        assert (await client.get(url, headers=headers["bob"])).status == 404
+        for viewer in ("alice", "admin"):
+            response = await client.get(url, headers=headers[viewer])
+            assert await response.json() == {
+                "owner": "alice",
+                "files": [
+                    {"kind": "output", "path": "first/same.png"},
+                    {"kind": "output", "path": "second/same.png"},
+                    {"kind": "temp", "path": "same.png"},
+                ],
+            }
+        response = await client.get("/auth/jobs/bob-job/files", headers=headers["admin"])
+        assert (await response.json())["owner"] == "bob"
+        response = await client.get("/api/jobs/alice-job", headers=headers["alice"])
+        job = await response.json()
+        assert job["preview_output"]["url"] == "/api/view?job_id=alice-job&type=output&filename=same.png&subfolder=first"
+        assert job["outputs"]["1"]["images"][1]["url"].endswith("&subfolder=second")
+        assert "url" not in job["outputs"]["1"]["images"][3]
+        assert (await client.get("/view", params={"job_id": "alice-job"}, headers=headers["bob"])).status == 404
 
 
 @pytest.mark.asyncio

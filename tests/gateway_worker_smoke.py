@@ -74,7 +74,7 @@ def generate(address, token):
         result = json.loads(body).get(job)
         if result:
             assert result["status"]["status_str"] == "success"
-            return result["outputs"]["2"]["images"][0]["filename"]
+            return job, result["outputs"]["2"]["images"][0]["filename"]
         time.sleep(0.25)
     raise RuntimeError("Workflow did not finish")
 
@@ -120,13 +120,32 @@ def smoke(image, root):
             assert call(address, "POST", "/auth/users", token=admin, body={"username": user, "password": password})[0] == 201
         alice = login(address, "alice", password)
         bob = login(address, "bob", password)
-        filename = generate(address, alice)
+        job, filename = generate(address, alice)
         view = "/view?" + urlencode({"filename": filename, "type": "output"})
         status, contents = call(address, "GET", view, token=alice)
         assert status == 200 and contents.startswith(b"\x89PNG")
         assert call(address, "GET", view, token=bob)[0] == 404
         assert (root / "alice" / "output" / filename).read_bytes() == contents
         assert not (root / "bob" / "output" / filename).exists()
+        files_path = f"/auth/jobs/{job}/files"
+        assert call(address, "GET", files_path, token=bob)[0] == 404
+        status, files = call(address, "GET", files_path, token=admin)
+        assert status == 200 and json.loads(files) == {
+            "owner": "alice", "files": [{"kind": "output", "path": filename}],
+        }
+        status, jobs = call(address, "GET", "/api/jobs?status=completed", token=admin)
+        assert status == 200
+        media_url = json.loads(jobs)["jobs"][0]["preview_output"]["url"]
+        assert call(address, "GET", media_url, token=bob)[0] == 404
+        assert call(address, "GET", media_url, token=admin) == (200, contents)
+        for user in ("alice", "bob"):
+            directory = root / user / "input"
+            directory.mkdir(exist_ok=True)
+            (directory / f"{user}.png").write_bytes(contents)
+        for user, token in (("alice", alice), ("bob", bob)):
+            status, files = call(address, "GET", "/internal/files/input", token=token)
+            assert status == 200 and json.loads(files) == [f"{user}.png [input]"]
+            assert call(address, "GET", "/internal/files/output", token=token)[0] == 403
         share_path = f"/auth/resources/alice/output/{filename}"
         assert call(address, "GET", share_path, token=bob)[0] == 403
         grant = {"resource": f"output:{filename}", "subject": "bob"}

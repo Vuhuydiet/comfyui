@@ -109,11 +109,10 @@ self-contained login screen. The page uses the same cookie-backed login flow
 as browser clients.
 
 After signing in, open **Account** in the workspace toolbar or **Settings →
-User → Manage account**. The dialog lets you change your password, manage file
-sharing, or sign out. Administrators also have a **Users** tab for creating
-and disabling accounts. Set up a private worker for each account that needs to
-run workflows. Password mode replaces the bundled Comfy account controls with
-the local account dialog.
+User → Manage account**. The dialog lets you change your password or sign out.
+Administrators also have a **Users** tab for creating and disabling accounts.
+Set up a private worker for each account that needs to run workflows. Password
+mode replaces the bundled Comfy account controls with the local account dialog.
 
 Reset an administrator locally with filesystem access:
 
@@ -141,10 +140,13 @@ with `GET`, `PUT`, or `DELETE`. The kinds are `userdata`, `input`, `output`, and
 `/auth/resources/{owner}/{kind}` and access any file in that account. Ordinary
 `/view` and `/userdata` requests continue to use the signed-in account.
 
-In **Account → Sharing**, choose a file to see its grants. Add or revoke read
-or write access for a named account, or enable a public read link. Copy the
-file link to share it. Administrators can select an owner to manage their
-files and grants. Named recipients must sign in before opening a file link.
+Use **Share** on a saved workflow, imported file, generated artifact, or job
+history record to open permissions for that exact record. A run with several
+outputs offers a file chooser. Add or revoke read or write access for a named
+account, enable a public read link, or copy the file link. The owner and
+administrators can manage grants. Named recipients must sign in before opening
+a file link. If a long expanded list scrolls its parent run out of view, use
+**Share outputs** in job history to select that file.
 
 `POST /auth/acl` grants a named account read or write access to one path. For
 example, an owner can send this body to let `bob` read a workflow.

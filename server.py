@@ -62,7 +62,10 @@ if dependencies_available():
 from app import agent_host
 from app.user_manager import UserManager, user_css_file_response
 from app.auth import AUTH_USER_KEY, AuthManager, auth_database_path, create_auth_middleware, load_auth_config, password_mode_enabled
-from app.gateway_resources import add_gateway_resource_routes, add_worker_resource_routes
+from app.gateway_resources import (
+    add_gateway_resource_routes, add_worker_resource_routes,
+    job_output_items, output_resource, set_job_output_urls,
+)
 from app import gateway_ui
 from app.workflow_workers import WorkflowWorkers
 from app.model_manager import ModelFileManager
@@ -288,7 +291,6 @@ class PromptServer():
         self.custom_node_manager = CustomNodeManager()
         self.subgraph_manager = SubgraphManager()
         self.node_replace_manager = NodeReplaceManager()
-        self.internal_routes = InternalRoutes(self)
         self.deploy_to_cloud_routes = deploy_to_cloud.DeployToCloudRoutes(self)
         self.supports = ["custom_nodes_from_web"]
         self.prompt_queue = execution.PromptQueue(self)
@@ -418,9 +420,25 @@ class PromptServer():
             except (aiohttp.ClientError, ConnectionError, TimeoutError) as error:
                 raise web.HTTPServiceUnavailable(text="Isolated workflow worker is unavailable") from error
 
+        async def _worker_inputs(request):
+            return await _worker_resource(request, "/internal/files/input", pass_query=False)
+
+        self.internal_routes = InternalRoutes(self, input_files=_worker_inputs if self.auth_manager.enabled else None)
         if self.auth_manager.enabled:
             add_gateway_resource_routes(routes, self.auth_manager, self.user_manager, _worker_resource)
             gateway_ui.add_routes(routes)
+
+            @routes.get("/auth/jobs/{job_id}/files")
+            async def job_files(request):
+                job_id = request.match_info["job_id"]
+                owner = self.prompt_owners.get(job_id)
+                if owner is None or not _visible_prompt(request, job_id):
+                    raise web.HTTPNotFound(text="Job not found")
+                job = get_job(job_id, [], [], self.prompt_queue.get_history(prompt_id=job_id))
+                if job is None:
+                    raise web.HTTPNotFound(text="Job not found")
+                files = {resource for item in job_output_items(job) if (resource := output_resource(item))}
+                return web.json_response({"owner": owner, "files": [{"kind": kind, "path": name} for kind, name in sorted(files)]})
         elif args.unix_socket:
             add_worker_resource_routes(routes)
 
@@ -726,7 +744,13 @@ class PromptServer():
         @routes.get("/view")
         async def view_image(request):
             if self.auth_manager.enabled:
-                return await _worker_resource(request, "/view")
+                job_id = request.query.get("job_id")
+                owner = None
+                if job_id is not None:
+                    owner = self.prompt_owners.get(job_id)
+                    if owner is None or not _visible_prompt(request, job_id):
+                        raise web.HTTPNotFound(text="Job not found")
+                return await _worker_resource(request, "/view", owner=owner)
             if "filename" in request.rel_url.query:
                 filename = request.rel_url.query["filename"]
 
@@ -1139,6 +1163,10 @@ class PromptServer():
 
             has_more = (offset + len(jobs)) < total
 
+            if self.auth_manager.enabled:
+                for job in jobs:
+                    set_job_output_urls(job)
+
             return web.json_response({
                 'jobs': jobs,
                 'pagination': {
@@ -1174,6 +1202,9 @@ class PromptServer():
                     {"error": "Job not found"},
                     status=404
                 )
+
+            if self.auth_manager.enabled:
+                set_job_output_urls(job)
 
             return web.json_response(job)
 

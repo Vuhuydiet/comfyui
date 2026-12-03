@@ -4,7 +4,7 @@ from pathlib import Path
 from aiohttp import web
 
 
-DOCUMENT_PATHS = frozenset({"/", "/auth/login.html", "/auth/account"})
+DOCUMENT_PATHS = frozenset({"/", "/auth/login.html", "/auth/account", "/auth/share"})
 UI_DIRECTORY = Path(__file__).with_name("gateway_ui")
 WORKSPACE_ASSETS = (
     '<link rel="stylesheet" href="/auth/ui/workspace.css">'
@@ -23,10 +23,11 @@ async def workspace_response(index):
 
 
 def add_routes(routes):
-    @routes.get("/auth/account")
-    async def account(request):
-        return web.FileResponse(UI_DIRECTORY / "account.html", headers={"X-Frame-Options": "SAMEORIGIN"})
+    @routes.get(r"/auth/{page:account|share}")
+    async def dialog(request):
+        return web.FileResponse(UI_DIRECTORY / f"{request.match_info['page']}.html",
+                                headers={"X-Frame-Options": "SAMEORIGIN"})
 
-    @routes.get(r"/auth/ui/{asset:(account|workspace)\.(css|js)}")
+    @routes.get(r"/auth/ui/{asset:account\.css|workspace\.css|(account|dialog|share|workspace)\.js}")
     async def asset(request):
         return web.FileResponse(UI_DIRECTORY / request.match_info["asset"])

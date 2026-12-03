@@ -12,6 +12,41 @@ import folder_paths
 from app.auth import AUTH_USER_KEY, RESOURCE_KINDS, resource_key
 
 
+def output_resource(item):
+    if not isinstance(item, dict):
+        return None
+    kind, filename, subfolder = item.get("type"), item.get("filename"), item.get("subfolder", "")
+    if kind not in ("output", "temp", "input") or not isinstance(filename, str) or not filename:
+        return None
+    if not isinstance(subfolder, str):
+        return None
+    name = f"{subfolder}/{filename}" if subfolder else filename
+    try:
+        resource_key(kind, name)
+    except ValueError:
+        return None
+    return kind, name
+
+
+def job_output_items(job):
+    for node in job.get("outputs", {}).values():
+        if isinstance(node, dict):
+            for items in node.values():
+                if isinstance(items, list):
+                    yield from items
+
+
+def set_job_output_urls(job):
+    # Media cards and list rows both carry their file URL in the native drag payload.
+    for item in (job.get("preview_output"), *job_output_items(job)):
+        resource = output_resource(item)
+        if resource:
+            kind, name = resource
+            subfolder, _, filename = name.rpartition("/")
+            url = str(URL("/api/view").with_query(job_id=job["id"], type=kind, filename=filename, subfolder=subfolder))
+            item.update(url=url, previewUrl=url)
+
+
 def file_target(directory, kind, name):
     root = Path(directory).resolve()
     try:

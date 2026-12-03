@@ -84,7 +84,8 @@ def create_auth_middleware(auth_manager: "AuthManager", browser_origin: str | No
             path in {"/ws", "/api/ws"} or request.method not in {"GET", "HEAD", "OPTIONS"}
         ) and origin != expected_origin:
             raise web.HTTPForbidden(text="Invalid browser origin")
-        if (path == "/internal" or path.startswith("/internal/")) and not principal["is_admin"]:
+        is_private_input_list = path == "/internal/files/input" and request.method in {"GET", "HEAD"}
+        if (path == "/internal" or path.startswith("/internal/")) and not (principal["is_admin"] or is_private_input_list):
             raise web.HTTPForbidden(text="Administrator access required")
         request[AUTH_USER_KEY] = principal
         response = await handler(request)

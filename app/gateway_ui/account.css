@@ -50,6 +50,7 @@ nav a { padding: 8px 12px; border-radius: 6px; color: var(--muted); font-weight:
 nav a:hover, nav a[aria-current] { background: var(--hover); color: var(--text); }
 nav a[aria-current] { box-shadow: inset 2px 0 var(--accent); }
 main { display: grid; align-content: start; gap: 12px; padding: 24px 24px 30px 12px; }
+main.share { padding: 16px 24px 24px; }
 .page { display: grid; gap: 16px; }
 .card { display: grid; min-width: 0; gap: 14px; padding: 18px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
 .card h2 + p, .card h3 + p { margin-top: 3px; }
