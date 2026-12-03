@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Account · ComfyUI</title>
+  <link rel="stylesheet" href="/auth/ui/account.css">
+  <script defer src="/auth/ui/account.js"></script>
+</head>
+<body>
+  <header class="page-header">
+    <img src="/assets/images/comfy-logo-wordmark.svg" alt="ComfyUI" width="88" height="25">
+    <a id="close-account" class="button secondary" href="/">Back to workspace</a>
+  </header>
+  <div class="layout">
+    <nav aria-label="Account settings">
+      <a href="#account" data-page="account">Account</a>
+      <a href="#sharing" data-page="sharing">Sharing</a>
+      <a href="#users" data-page="users" hidden>Users</a>
+    </nav>
+    <main>
+      <p id="notice" role="status" hidden></p>
+      <p id="loading">Loading account…</p>
+
+      <section id="account" class="page" hidden>
+        <h1>Account</h1>
+        <div class="card session-card">
+          <div>
+            <h2 id="username"></h2>
+            <p id="role"></p>
+          </div>
+          <button id="sign-out" class="secondary" type="button">Sign out</button>
+        </div>
+        <section class="card" aria-labelledby="password-heading">
+          <h2 id="password-heading">Change password</h2>
+          <p>Changing your password signs you out of all sessions.</p>
+          <form id="password-form" method="post" action="/auth/password">
+            <label class="field">Current password
+              <input name="current_password" type="password" autocomplete="current-password" required>
+            </label>
+            <div class="columns">
+              <label class="field">New password
+                <input name="new_password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required>
+              </label>
+              <label class="field">Confirm new password
+                <input name="confirmation" type="password" autocomplete="new-password" required>
+              </label>
+            </div>
+            <small>Use at least 12 characters.</small>
+            <button class="primary" type="submit">Change password</button>
+          </form>
+        </section>
+      </section>
+
+      <section id="sharing" class="page" hidden>
+        <h1>Sharing</h1>
+        <form id="resource-form" class="card">
+          <h2>Choose a file</h2>
+          <div class="columns">
+            <label class="field" id="owner-field" hidden>Owner
+              <select id="owner" name="owner"></select>
+            </label>
+            <label class="field">Location
+              <select id="kind" name="kind">
+                <option value="userdata">Workflows and settings</option>
+                <option value="input">Uploads</option>
+                <option value="output">Outputs</option>
+                <option value="temp">Temporary files</option>
+              </select>
+            </label>
+          </div>
+          <label class="field">File path
+            <input id="file" name="file" list="files" autocomplete="off" required>
+            <datalist id="files"></datalist>
+          </label>
+          <small id="file-status" aria-live="polite"></small>
+          <button class="secondary" type="submit">Show permissions</button>
+        </form>
+
+        <section id="permissions" class="card" aria-labelledby="permissions-heading" hidden>
+          <div class="section-heading">
+            <div>
+              <h2 id="permissions-heading">Permissions</h2>
+              <p id="selected-file" class="file-path"></p>
+            </div>
+            <a id="download" class="button secondary">Download</a>
+          </div>
+          <ul id="grants" class="rows" aria-label="Existing grants"></ul>
+          <form id="grant-form" class="grant-form" method="post" action="/auth/acl">
+            <label class="field">Username
+              <input name="subject" list="recipients" autocomplete="off" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}" maxlength="64" required>
+              <datalist id="recipients"></datalist>
+            </label>
+            <label class="field">Access
+              <select name="permission">
+                <option value="read">Read</option>
+                <option value="write">Read, replace, and delete</option>
+              </select>
+            </label>
+            <button class="primary" type="submit">Save grant</button>
+          </form>
+          <div class="section-heading public-access">
+            <div>
+              <h3>Public link</h3>
+              <p>Anyone who can reach this server can download the file from a public link.</p>
+            </div>
+            <div class="actions">
+              <button id="copy-link" class="secondary" type="button">Copy link</button>
+              <button id="public-link" class="secondary" type="button">Enable public link</button>
+            </div>
+          </div>
+          <input id="share-link" aria-label="File link" readonly hidden>
+        </section>
+      </section>
+
+      <section id="users" class="page" hidden>
+        <h1>Users</h1>
+        <section class="card" aria-labelledby="users-heading">
+          <h2 id="users-heading">Local accounts</h2>
+          <ul id="accounts" class="rows" aria-label="Local accounts"></ul>
+        </section>
+        <form id="create-user" class="card" method="post" action="/auth/users">
+          <h2>Create account</h2>
+          <div class="columns">
+            <label class="field">Username
+              <input name="username" autocomplete="off" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}" maxlength="64" required>
+            </label>
+            <label class="field">Initial password
+              <input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required>
+            </label>
+          </div>
+          <label class="checkbox"><input name="is_admin" type="checkbox"> Administrator</label>
+          <small>Provision a private worker on the host before this account can run workflows.</small>
+          <button class="primary" type="submit">Create account</button>
+        </form>
+      </section>
+      <noscript>Enable JavaScript to manage your account.</noscript>
+    </main>
+  </div>
+  <dialog id="confirmation" aria-labelledby="confirm-title">
+    <form method="dialog">
+      <h2 id="confirm-title"></h2>
+      <p id="confirm-message"></p>
+      <div class="actions">
+        <button class="secondary" value="cancel" autofocus>Cancel</button>
+        <button id="confirm-submit" class="danger" value="confirm"></button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

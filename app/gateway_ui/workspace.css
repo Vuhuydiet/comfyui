@@ -1,0 +1,49 @@
+[data-testid="login-button"],
+[data-testid="login-button-popover"],
+[data-testid="current-user-button"],
+[data-testid="current-user-popover"],
+[data-testid="settings-dialog"] .user-settings-container > :not(.gateway-account-settings) {
+  display: none !important;
+}
+
+.gateway-account-trigger {
+  display: inline-flex;
+  min-height: 32px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 1px solid var(--border, #3c3d42);
+  border-radius: 8px;
+  background: var(--secondary, #202121);
+  color: var(--foreground, #f3f3f3);
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.gateway-account-trigger:hover { background: var(--accent, #313235); }
+.gateway-account-trigger:focus-visible { outline: 2px solid #73c2fa; outline-offset: 2px; }
+.gateway-account-trigger > i { width: 16px; height: 16px; }
+body > .gateway-account-trigger { position: fixed; top: 12px; right: 12px; z-index: 20; }
+.gateway-account-settings h2 { margin-bottom: 8px; font-size: 22px; font-weight: 650; }
+.gateway-account-settings p { margin-bottom: 16px; color: var(--muted-foreground, #b4b4b4); }
+
+.gateway-account-dialog {
+  position: fixed;
+  inset: 0;
+  width: min(880px, calc(100% - 24px));
+  height: min(720px, calc(100% - 24px));
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border, #3c3d42);
+  border-radius: 14px;
+  background: #171718;
+  color: #f3f3f3;
+}
+
+.gateway-account-dialog::backdrop { background: #0009; }
+.gateway-account-dialog iframe { display: block; width: 100%; height: 100%; border: 0; }

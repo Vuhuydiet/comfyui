@@ -108,6 +108,13 @@ Opening the ComfyUI root while signed out redirects to `/auth/login.html`, a
 self-contained login screen. The page uses the same cookie-backed login flow
 as browser clients.
 
+After signing in, open **Account** in the workspace toolbar or **Settings →
+User → Manage account**. The dialog lets you change your password, manage file
+sharing, or sign out. Administrators also have a **Users** tab for creating
+and disabling accounts. Set up a private worker for each account that needs to
+run workflows. Password mode replaces the bundled Comfy account controls with
+the local account dialog.
+
 Reset an administrator locally with filesystem access:
 
 ```sh
@@ -133,6 +140,11 @@ with `GET`, `PUT`, or `DELETE`. The kinds are `userdata`, `input`, `output`, and
 `userdata/comfy.settings.json`. Owners and administrators can list files at
 `/auth/resources/{owner}/{kind}` and access any file in that account. Ordinary
 `/view` and `/userdata` requests continue to use the signed-in account.
+
+In **Account → Sharing**, choose a file to see its grants. Add or revoke read
+or write access for a named account, or enable a public read link. Copy the
+file link to share it. Administrators can select an owner to manage their
+files and grants. Named recipients must sign in before opening a file link.
 
 `POST /auth/acl` grants a named account read or write access to one path. For
 example, an owner can send this body to let `bob` read a workflow.

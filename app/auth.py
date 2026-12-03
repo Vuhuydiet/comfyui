@@ -25,6 +25,8 @@ from typing import Any
 from aiohttp import web
 from yarl import URL
 
+from app.gateway_ui import DOCUMENT_PATHS
+
 AUTH_USER_KEY = getattr(web, "RequestKey", web.AppKey)("comfy.auth_user", dict)
 RESOURCE_KINDS = frozenset({"userdata", "input", "output", "temp"})
 
@@ -73,7 +75,7 @@ def create_auth_middleware(auth_manager: "AuthManager", browser_origin: str | No
         if principal is None:
             if request.method in {"GET", "HEAD"} and getattr(request.match_info.handler, "gateway_public_resource", False):
                 return await handler(request)
-            if path == "/" and request.method in {"GET", "HEAD"}:
+            if path in DOCUMENT_PATHS and request.method in {"GET", "HEAD"}:
                 raise web.HTTPFound("/auth/login.html", headers={"Cache-Control": "no-store"})
             if path in {"/ws", "/api/ws"}:
                 return web.Response(status=401, text="Authentication required")
@@ -438,7 +440,8 @@ class AuthManager:
         @routes.get("/auth/login.html")
         async def login_page(request: web.Request) -> web.Response:
             return web.FileResponse(
-                Path(__file__).with_name("auth_login.html"), headers={"Cache-Control": "no-store"},
+                Path(__file__).with_name("auth_login.html"),
+                headers={"Cache-Control": "no-store", "X-Frame-Options": "SAMEORIGIN"},
             )
 
         @routes.post("/auth/refresh")

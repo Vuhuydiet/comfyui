@@ -33,7 +33,7 @@ def gateway_client(monkeypatch, tmp_path, **config):
 @pytest.mark.asyncio
 async def test_browser_can_follow_a_link_to_the_gateway(monkeypatch, tmp_path):
     client, headers = gateway_client(monkeypatch, tmp_path)
-    (tmp_path / "index.html").write_text("ComfyUI frontend")
+    (tmp_path / "index.html").write_text("<!doctype html><head></head><body>ComfyUI frontend</body>")
     navigation = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
     token = headers["alice"]["Authorization"].split()[1]
 
@@ -49,8 +49,36 @@ async def test_browser_can_follow_a_link_to_the_gateway(monkeypatch, tmp_path):
         browser = {**navigation, "Cookie": f"comfyui_session={token}"}
         response = await client.get("/", headers=browser)
         assert response.status == 200
-        assert await response.text() == "ComfyUI frontend"
+        html = await response.text()
+        assert "ComfyUI frontend" in html
+        assert '/auth/ui/workspace.js' in html
         assert (await client.get("/queue", headers=browser)).status == 403
+
+        response = await client.get("/auth/account", headers=navigation)
+        assert response.url.path == "/auth/login.html"
+        response = await client.get("/auth/account", headers=browser)
+        assert response.status == 200
+        assert "Change password" in await response.text()
+        assert response.headers["X-Frame-Options"] == "SAMEORIGIN"
+        assert (await client.get("/auth/ui/account.js")).status == 401
+        assert (await client.get("/auth/ui/account.js", headers=browser)).status == 403
+        assert (await client.get("/auth/ui/account.js", headers=headers["alice"])).status == 200
+
+
+@pytest.mark.asyncio
+async def test_existing_frontend_does_not_load_gateway_controls(monkeypatch, tmp_path):
+    monkeypatch.setattr(folder_paths, "user_directory", str(tmp_path / "user"))
+    monkeypatch.setattr(server.args, "auth_mode", "disabled")
+    monkeypatch.setattr(server.args, "front_end_root", str(tmp_path))
+    (tmp_path / "index.html").write_text("ComfyUI frontend")
+    instance = server.PromptServer(asyncio.get_running_loop(), MagicMock(enabled=False), auth_config={})
+    instance.app.add_routes(instance.routes)
+
+    async with TestClient(TestServer(instance.app)) as client:
+        response = await client.get("/")
+        assert response.status == 200
+        assert await response.text() == "ComfyUI frontend"
+        assert (await client.get("/auth/account")).status == 404
 
 
 @pytest.mark.asyncio
@@ -71,9 +99,12 @@ async def test_workflow_permissions_include_revocable_public_and_named_grants(mo
         assert response.status == 200
         assert response.headers["Content-Disposition"] == "attachment"
         assert await response.json(content_type=None) == {"value": 1}
+        navigation = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+        assert (await client.get(url, headers=navigation)).status == 200
+        assert (await client.get(url, headers={"Sec-Fetch-Site": "cross-site"})).status == 403
         assert (await client.put(url, data=b"new", headers=headers["bob"])).status == 403
         assert (await client.delete("/auth/acl", params=grant, headers=headers["alice"])).status == 204
-        assert (await client.get(url)).status == 401
+        assert (await client.get(url, headers=navigation)).status == 401
 
         body = {**grant, "subject": "bob", "permission": "write"}
         assert (await client.post("/auth/acl", json=body, headers=headers["alice"])).status == 204

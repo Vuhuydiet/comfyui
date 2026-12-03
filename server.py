@@ -63,6 +63,7 @@ from app import agent_host
 from app.user_manager import UserManager, user_css_file_response
 from app.auth import AUTH_USER_KEY, AuthManager, auth_database_path, create_auth_middleware, load_auth_config, password_mode_enabled
 from app.gateway_resources import add_gateway_resource_routes, add_worker_resource_routes
+from app import gateway_ui
 from app.workflow_workers import WorkflowWorkers
 from app.model_manager import ModelFileManager
 from app.custom_node_manager import CustomNodeManager
@@ -211,7 +212,7 @@ def create_origin_only_middleware(*, allow_gateway_navigation=False):
             if not (
                 allow_gateway_navigation
                 and request.method in {"GET", "HEAD"}
-                and request.path in {"/", "/auth/login.html"}
+                and (request.path in gateway_ui.DOCUMENT_PATHS or getattr(request.match_info.handler, "gateway_public_resource", False))
                 and request.headers.get("Sec-Fetch-Mode") == "navigate"
                 and request.headers.get("Sec-Fetch-Dest") == "document"
             ):
@@ -419,6 +420,7 @@ class PromptServer():
 
         if self.auth_manager.enabled:
             add_gateway_resource_routes(routes, self.auth_manager, self.user_manager, _worker_resource)
+            gateway_ui.add_routes(routes)
         elif args.unix_socket:
             add_worker_resource_routes(routes)
 
@@ -504,7 +506,8 @@ class PromptServer():
 
         @routes.get("/")
         async def get_root(request):
-            response = web.FileResponse(os.path.join(self.web_root, "index.html"))
+            index = os.path.join(self.web_root, "index.html")
+            response = await gateway_ui.workspace_response(index) if self.auth_manager.enabled else web.FileResponse(index)
             response.headers['Cache-Control'] = 'no-store, must-revalidate'
             response.headers["Pragma"] = "no-cache"
             response.headers["Expires"] = "0"
